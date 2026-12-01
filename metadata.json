@@ -1,0 +1,7 @@
+{
+  "name": "VoxaDesk AI",
+  "description": "24/7 AI Voice Receptionist, Missed-Call SMS Recovery, and White-Label Agency Lead-Recovery Platform",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
+

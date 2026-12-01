@@ -1,0 +1,42 @@
+{
+  "entities": {
+    "User": {
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "email": { "type": "string" },
+        "displayName": { "type": "string" },
+        "planTier": { "type": "string" },
+        "subscriptionStatus": { "type": "string" },
+        "isAdmin": { "type": "boolean" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["uid", "email", "planTier", "subscriptionStatus", "isAdmin"]
+    },
+    "Payment": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "userId": { "type": "string" },
+        "userEmail": { "type": "string" },
+        "plan": { "type": "string" },
+        "code": { "type": "string" },
+        "amountKES": { "type": "number" },
+        "status": { "type": "string" },
+        "date": { "type": "string" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "userId", "userEmail", "plan", "code", "amountKES", "status"]
+    }
+  },
+  "firestore": {
+    "paths": {
+      "users/{userId}": {
+        "entity": "User"
+      },
+      "payments/{paymentId}": {
+        "entity": "Payment"
+      }
+    }
+  }
+}

@@ -1,0 +1,35 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // Helper function to check admin status
+    function isAdmin() {
+      return request.auth != null && request.auth.token.email == 'dentoneolls@gmail.com';
+    }
+
+    // Users collection: users can read/write their own document
+    // Strict block on users editing planTier, subscriptionStatus, or isAdmin unless admin
+    match /users/{userId} {
+      allow read: if request.auth != null && (request.auth.uid == userId || isAdmin());
+      allow create: if request.auth != null && request.auth.uid == userId;
+      allow update: if request.auth != null && request.auth.uid == userId && (
+        isAdmin() || (
+          request.resource.data.planTier == resource.data.planTier &&
+          request.resource.data.subscriptionStatus == resource.data.subscriptionStatus &&
+          request.resource.data.isAdmin == resource.data.isAdmin
+        )
+      );
+      allow delete: if isAdmin();
+    }
+
+    // Payments collection: authenticated users can create payments with status == 'pending'
+    // Only admin can approve/update payments
+    match /payments/{paymentId} {
+      allow read: if request.auth != null;
+      allow create: if request.auth != null && 
+        request.resource.data.userId == request.auth.uid && 
+        request.resource.data.status == 'pending';
+      allow update, delete: if isAdmin();
+    }
+  }
+}

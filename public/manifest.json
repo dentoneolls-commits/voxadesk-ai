@@ -1,0 +1,19 @@
+{
+  "id": "/",
+  "name": "VoxaDesk AI",
+  "short_name": "VoxaDesk",
+  "description": "24/7 AI Voice Receptionist, Missed-Call SMS Recovery, and White-Label Agency Lead-Recovery Platform",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#0F172A",
+  "theme_color": "#0F172A",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "192x192 512x512",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
