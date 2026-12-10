@@ -9,6 +9,59 @@ dotenv.config();
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
+const PAYPAL_API_BASE = 'https://api-m.paypal.com';
+const PAYPAL_CLIENT_ID =
+  process.env.PAYPAL_CLIENT_ID ||
+  process.env.VITE_PAYPAL_CLIENT_ID ||
+  'BAAdigt4bbp-Pp8kCMnm0QRhv8r2mDsYYKutt5IceM2Pw8eqRIy4KaWDlaOsvGLIbOdlYNzvYB5zhuNTng';
+
+const PLAN_PRICES_USD: Record<string, number> = {
+  'Growth ($299/mo)': 299,
+  'Scale ($999/mo)': 999,
+  'White-Label Agency ($1,499/mo)': 1499,
+};
+
+const PAYPAL_RATES: Record<string, number> = {
+  USD: 1.0,
+  EUR: 0.92,
+  GBP: 0.79,
+  CAD: 1.38,
+  AUD: 1.52,
+};
+
+function getExpectedPayPalAmount(planName: string, currency: string): string | null {
+  const baseUsd = PLAN_PRICES_USD[planName];
+  const rate = PAYPAL_RATES[currency];
+  if (!baseUsd || !rate) return null;
+  if (currency === 'USD') return baseUsd.toFixed(2);
+  return Math.round(baseUsd * rate).toFixed(2);
+}
+
+async function getPayPalAccessToken(): Promise<string> {
+  const paypalSecret = process.env.PAYPAL_CLIENT_SECRET;
+  if (!paypalSecret) {
+    throw new Error('PAYPAL_CLIENT_SECRET is not configured in server environment variables.');
+  }
+  const authHeader = Buffer.from(`${PAYPAL_CLIENT_ID}:${paypalSecret}`).toString('base64');
+  const tokenRes = await fetch(`${PAYPAL_API_BASE}/v1/oauth2/token`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Basic ${authHeader}`,
+      'Content-Type': 'application/x-www-form-urlencoded',
+    },
+    body: 'grant_type=client_credentials',
+  });
+  if (!tokenRes.ok) {
+    const errText = await tokenRes.text();
+    throw new Error(`PayPal OAuth failed (${tokenRes.status}): ${errText}`);
+  }
+  const tokenData = (await tokenRes.json()) as { access_token?: string };
+  if (!tokenData.access_token) {
+    throw new Error('PayPal OAuth did not return an access token.');
+  }
+  return tokenData.access_token;
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json());
@@ -23,10 +76,121 @@ async function startServer() {
     },
   });
 
+  // Check whether PayPal server-side security key is configured
+  app.get('/api/paypal/status', (_req, res) => {
+    res.json({
+      serverVerified: Boolean(process.env.PAYPAL_CLIENT_SECRET),
+    });
+  });
+
+  // Server-side PayPal Order Creation (enforces catalog pricing and keeps PAYPAL_CLIENT_SECRET on server)
+  app.post('/api/paypal/create-order', async (req, res) => {
+    try {
+      const { planName, currency } = req.body || {};
+      if (typeof planName !== 'string' || typeof currency !== 'string') {
+        res.status(400).json({ error: 'Invalid planName or currency.' });
+        return;
+      }
+      const expectedAmount = getExpectedPayPalAmount(planName, currency);
+      if (!expectedAmount) {
+        res.status(400).json({ error: 'Unsupported plan or PayPal currency.' });
+        return;
+      }
+
+      const accessToken = await getPayPalAccessToken();
+      const orderRes = await fetch(`${PAYPAL_API_BASE}/v2/checkout/orders`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          intent: 'CAPTURE',
+          purchase_units: [
+            {
+              description: `VoxaDesk AI - ${planName}`,
+              amount: {
+                currency_code: currency,
+                value: expectedAmount,
+              },
+            },
+          ],
+        }),
+      });
+
+      const orderData = (await orderRes.json()) as { id?: string; message?: string };
+      if (!orderRes.ok || !orderData.id) {
+        res.status(502).json({ error: orderData.message || 'Failed to create PayPal order.' });
+        return;
+      }
+      res.json({ id: orderData.id });
+    } catch (error: any) {
+      console.error('PayPal create-order error:', error);
+      res.status(500).json({ error: error.message || 'PayPal order creation failed.' });
+    }
+  });
+
+  // Server-side PayPal Order Capture & Verification
+  app.post('/api/paypal/capture-order', async (req, res) => {
+    try {
+      const { orderId, planName, currency } = req.body || {};
+      if (
+        typeof orderId !== 'string' ||
+        !/^[A-Z0-9]{10,40}$/i.test(orderId) ||
+        typeof planName !== 'string' ||
+        typeof currency !== 'string'
+      ) {
+        res.status(400).json({ error: 'Invalid PayPal order parameters.' });
+        return;
+      }
+
+      const expectedAmount = getExpectedPayPalAmount(planName, currency);
+      if (!expectedAmount) {
+        res.status(400).json({ error: 'Unsupported plan or PayPal currency.' });
+        return;
+      }
+
+      const accessToken = await getPayPalAccessToken();
+      const captureRes = await fetch(
+        `${PAYPAL_API_BASE}/v2/checkout/orders/${encodeURIComponent(orderId)}/capture`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'application/json',
+          },
+        }
+      );
+
+      const captureData = (await captureRes.json()) as any;
+      if (!captureRes.ok || captureData.status !== 'COMPLETED') {
+        res.status(402).json({
+          error: captureData?.message || `PayPal capture failed with status: ${captureData?.status || 'UNKNOWN'}`,
+        });
+        return;
+      }
+
+      const captureAmount = captureData?.purchase_units?.[0]?.payments?.captures?.[0]?.amount;
+      if (
+        captureAmount &&
+        (captureAmount.currency_code !== currency ||
+          Number(captureAmount.value) < Number(expectedAmount) - 0.01)
+      ) {
+        res.status(400).json({ error: 'Captured PayPal amount or currency does not match selected plan.' });
+        return;
+      }
+
+      res.json({ success: true, details: captureData });
+    } catch (error: any) {
+      console.error('PayPal capture-order error:', error);
+      res.status(500).json({ error: error.message || 'PayPal capture verification failed.' });
+    }
+  });
+
   // API endpoint to test AI Voice / SMS Receptionist
   app.post('/api/ai/test-agent', async (req, res) => {
     try {
-      const { businessName, industry, greetingScript, customerMessage, callType } = req.body;
+      const { businessName, industry, greetingScript, customerMessage } = req.body;
 
       const systemPrompt = `You are VoxaDesk AI, an advanced 24/7 AI Voice Receptionist and Missed-Call SMS Recovery agent for ${businessName || 'Apex Business'} (${industry || 'Professional Services'}).
 Your goal is to politely greet the caller, understand their needs, qualify their budget/intent, answer inquiries based on company guidelines, and secure a calendar appointment or confirm an instant SMS follow-up.
