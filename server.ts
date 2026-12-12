@@ -10,9 +10,10 @@ dotenv.config();
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const PAYPAL_API_BASE = 'https://api-m.paypal.com';
+const cleanEnvValue = (val?: string) => (val || '').trim().replace(/^["']|["']$/g, '');
 const PAYPAL_CLIENT_ID =
-  process.env.PAYPAL_CLIENT_ID ||
-  process.env.VITE_PAYPAL_CLIENT_ID ||
+  cleanEnvValue(process.env.PAYPAL_CLIENT_ID) ||
+  cleanEnvValue(process.env.VITE_PAYPAL_CLIENT_ID) ||
   'BAAdigt4bbp-Pp8kCMnm0QRhv8r2mDsYYKutt5IceM2Pw8eqRIy4KaWDlaOsvGLIbOdlYNzvYB5zhuNTng';
 
 const PLAN_PRICES_USD: Record<string, number> = {
@@ -37,11 +38,17 @@ function getExpectedPayPalAmount(planName: string, currency: string): string | n
   return Math.round(baseUsd * rate).toFixed(2);
 }
 
+let cachedPayPalToken: { token: string; expiresAt: number } | null = null;
+
 async function getPayPalAccessToken(): Promise<string> {
-  const paypalSecret = process.env.PAYPAL_CLIENT_SECRET;
+  const paypalSecret = cleanEnvValue(process.env.PAYPAL_CLIENT_SECRET);
   if (!paypalSecret) {
     throw new Error('PAYPAL_CLIENT_SECRET is not configured in server environment variables.');
   }
+  if (cachedPayPalToken && Date.now() < cachedPayPalToken.expiresAt) {
+    return cachedPayPalToken.token;
+  }
+
   const authHeader = Buffer.from(`${PAYPAL_CLIENT_ID}:${paypalSecret}`).toString('base64');
   const tokenRes = await fetch(`${PAYPAL_API_BASE}/v1/oauth2/token`, {
     method: 'POST',
@@ -52,13 +59,19 @@ async function getPayPalAccessToken(): Promise<string> {
     body: 'grant_type=client_credentials',
   });
   if (!tokenRes.ok) {
+    cachedPayPalToken = null;
     const errText = await tokenRes.text();
     throw new Error(`PayPal OAuth failed (${tokenRes.status}): ${errText}`);
   }
-  const tokenData = (await tokenRes.json()) as { access_token?: string };
+  const tokenData = (await tokenRes.json()) as { access_token?: string; expires_in?: number };
   if (!tokenData.access_token) {
     throw new Error('PayPal OAuth did not return an access token.');
   }
+  const ttlMs = Math.max(60, (tokenData.expires_in || 300) - 60) * 1000;
+  cachedPayPalToken = {
+    token: tokenData.access_token,
+    expiresAt: Date.now() + ttlMs,
+  };
   return tokenData.access_token;
 }
 
@@ -85,11 +98,19 @@ async function startServer() {
     });
   });
 
-  // Check whether PayPal server-side security key is configured
-  app.get('/api/paypal/status', (_req, res) => {
-    res.json({
-      serverVerified: Boolean(process.env.PAYPAL_CLIENT_SECRET),
-    });
+  // Check whether server-side PayPal REST OAuth credentials authenticate cleanly
+  app.get('/api/paypal/status', async (_req, res) => {
+    const hasSecret = Boolean(cleanEnvValue(process.env.PAYPAL_CLIENT_SECRET));
+    if (!hasSecret) {
+      res.json({ serverVerified: false });
+      return;
+    }
+    try {
+      await getPayPalAccessToken();
+      res.json({ serverVerified: true });
+    } catch {
+      res.json({ serverVerified: false });
+    }
   });
 
   // Server-side PayPal Order Creation (enforces Ringlatch catalog pricing & receipt descriptions)
@@ -115,6 +136,10 @@ async function startServer() {
         },
         body: JSON.stringify({
           intent: 'CAPTURE',
+          application_context: {
+            brand_name: 'Ringlatch',
+            shipping_preference: 'NO_SHIPPING',
+          },
           purchase_units: [
             {
               description: planName,

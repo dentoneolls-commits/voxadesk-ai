@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   PhoneCall,
   Zap,
@@ -277,6 +277,7 @@ export default function App() {
   const [paypalProcessing, setPaypalProcessing] = useState(false);
   const [paypalError, setPaypalError] = useState('');
   const [paypalServerVerified, setPaypalServerVerified] = useState(false);
+  const usedServerOrderRef = useRef(false);
 
   // Admin preview toggle so admin can also preview locked state if desired
   const [previewFreeMode, setPreviewFreeMode] = useState(false);
@@ -1089,9 +1090,28 @@ export default function App() {
       return;
     }
 
+    const expectedAmountStr = getPayPalAmount(selectedPlan);
+    const capturedAmount =
+      details?.purchase_units?.[0]?.payments?.captures?.[0]?.amount ||
+      details?.purchase_units?.[0]?.amount;
+    if (
+      capturedAmount?.value &&
+      Number(capturedAmount.value) !== Number(expectedAmountStr)
+    ) {
+      setPaypalError('Captured payment amount did not match the selected plan.');
+      return;
+    }
+    if (
+      capturedAmount?.currency_code &&
+      capturedAmount.currency_code !== paypalCurrency
+    ) {
+      setPaypalError('Captured payment currency did not match the selected currency.');
+      return;
+    }
+
     const orderId = details?.id || `PP-${Date.now()}`;
     const payerEmail = details?.payer?.email_address || currentUser.email || '';
-    const amountPaid = Number(getPayPalAmount(selectedPlan));
+    const amountPaid = Number(expectedAmountStr);
     const kesRate = CURRENCIES.find((c) => c.code === 'KES')?.rate || 130;
     const amountKES = Math.round(selectedPlan.priceUSD * kesRate);
     const nowIso = new Date().toISOString();
@@ -2923,25 +2943,38 @@ export default function App() {
                     >
                       <PayPalButtons
                         style={{ layout: 'vertical', color: 'blue', shape: 'rect', label: 'pay', height: 42 }}
-                        forceReRender={[getPayPalAmount(selectedPlan), paypalCurrency, selectedPlan.name, paypalServerVerified]}
+                        forceReRender={[getPayPalAmount(selectedPlan), paypalCurrency, selectedPlan.name]}
                         createOrder={async (_data, actions) => {
+                          setPaypalError('');
+                          usedServerOrderRef.current = false;
+
                           if (paypalServerVerified) {
-                            const res = await fetch('/api/paypal/create-order', {
-                              method: 'POST',
-                              headers: { 'Content-Type': 'application/json' },
-                              body: JSON.stringify({
-                                planName: selectedPlan.name,
-                                currency: paypalCurrency
-                              })
-                            });
-                            const data = await res.json();
-                            if (!res.ok || !data.id) {
-                              throw new Error(data.error || 'Failed to initialize PayPal order.');
+                            try {
+                              const res = await fetch('/api/paypal/create-order', {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({
+                                  planName: selectedPlan.name,
+                                  currency: paypalCurrency
+                                })
+                              });
+                              const data = await res.json().catch(() => ({}));
+                              if (res.ok && data?.id) {
+                                usedServerOrderRef.current = true;
+                                return data.id;
+                              }
+                              setPaypalServerVerified(false);
+                            } catch {
+                              setPaypalServerVerified(false);
                             }
-                            return data.id;
                           }
+
+                          usedServerOrderRef.current = false;
                           return actions.order.create({
                             intent: 'CAPTURE',
+                            application_context: {
+                              shipping_preference: 'NO_SHIPPING'
+                            },
                             purchase_units: [
                               {
                                 description: selectedPlan.name,
@@ -2976,7 +3009,7 @@ export default function App() {
                           setPaypalError('');
                           try {
                             let details: any;
-                            if (paypalServerVerified) {
+                            if (usedServerOrderRef.current) {
                               const res = await fetch('/api/paypal/capture-order', {
                                 method: 'POST',
                                 headers: { 'Content-Type': 'application/json' },
@@ -2986,13 +3019,18 @@ export default function App() {
                                   currency: paypalCurrency
                                 })
                               });
-                              const result = await res.json();
-                              if (!res.ok || !result.success) {
+                              const result = await res.json().catch(() => ({}));
+                              if (res.ok && result?.success) {
+                                details = result.details;
+                              } else if (actions.order) {
+                                details = await actions.order.capture();
+                              } else {
                                 throw new Error(result.error || 'Server-side PayPal capture failed.');
                               }
-                              details = result.details;
                             } else {
-                              if (!actions.order) return;
+                              if (!actions.order) {
+                                throw new Error('PayPal order capture is unavailable.');
+                              }
                               details = await actions.order.capture();
                             }
                             await handlePayPalSuccess(details);
