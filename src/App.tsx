@@ -163,11 +163,60 @@ function normalizeProfileRow(row: any) {
   };
 }
 
+const TRIAL_SESSION_STORAGE_KEY = 'ringlatch_trial_session';
+
+function getSavedTrialSession(): {
+  id: string;
+  email: string;
+  created_at: string;
+  trialStartedAt: string;
+  planTier?: string;
+  subscriptionStatus?: string;
+  lastPaymentId?: string;
+} | null {
+  try {
+    const raw = window.localStorage.getItem(TRIAL_SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.email === 'string' && typeof parsed.trialStartedAt === 'string') {
+      return parsed;
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return null;
+}
+
+function saveTrialSession(payload: {
+  id: string;
+  email: string;
+  created_at: string;
+  trialStartedAt: string;
+  planTier?: string;
+  subscriptionStatus?: string;
+  lastPaymentId?: string;
+}) {
+  try {
+    window.localStorage.setItem(TRIAL_SESSION_STORAGE_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function clearSavedTrialSession() {
+  try {
+    window.localStorage.removeItem(TRIAL_SESSION_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 function formatRemainingTime(ms: number): string {
-  const totalMinutes = Math.max(0, Math.floor(ms / 60000));
-  const hours = Math.floor(totalMinutes / 60);
-  const minutes = totalMinutes % 60;
-  return `${hours}h ${minutes}m remaining`;
+  const totalSeconds = Math.max(0, Math.floor(ms / 1000));
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  return `${hours}h ${String(minutes).padStart(2, '0')}m ${String(seconds).padStart(2, '0')}s remaining`;
 }
 
 // Live PayPal Client ID (public browser key)
@@ -397,12 +446,16 @@ export default function App() {
   };
 
   const syncSupabaseUserProfile = async (user: any) => {
-    const isAdminUser = user.email === 'dentoneolls@gmail.com';
-    const rawEmail = user.email || '';
+    const savedSession = getSavedTrialSession();
+    const rawEmail = user.email || user.user_metadata?.email || savedSession?.email || '';
+    const isAdminUser = rawEmail === 'dentoneolls@gmail.com';
     const normEmail = normalizeEmail(rawEmail);
     const eHash = normEmail ? await sha256Hex(normEmail) : '';
     const trialStartedIso =
-      user.user_metadata?.trial_started_at || user.created_at || new Date().toISOString();
+      user.user_metadata?.trial_started_at ||
+      savedSession?.trialStartedAt ||
+      user.created_at ||
+      new Date().toISOString();
     const trialStartedMs = Date.parse(trialStartedIso);
     const trialExpiresIso = Number.isNaN(trialStartedMs)
       ? new Date(Date.now() + TRIAL_DURATION_MS).toISOString()
@@ -415,8 +468,10 @@ export default function App() {
 
     const defaultPlanTier = isAdminUser
       ? 'Ringlatch White Label Agency - $1499/mo'
-      : '24-Hour Free Trial';
-    const defaultStatus = isAdminUser ? 'Active' : 'TrialActive';
+      : savedSession?.planTier || '24-Hour Free Trial';
+    const defaultStatus = isAdminUser
+      ? 'Active'
+      : savedSession?.subscriptionStatus || 'TrialActive';
 
     const localSessionProfile = normalizeProfileRow({
       id: user.id,
@@ -430,6 +485,7 @@ export default function App() {
       is_admin: isAdminUser,
       trial_started_at: trialStartedIso,
       trial_expires_at: trialExpiresIso,
+      last_payment_id: savedSession?.lastPaymentId || null,
       created_at: user.created_at || trialStartedIso
     });
 
@@ -552,30 +608,56 @@ export default function App() {
     fetchServerNowMs();
   }, []);
 
-  // Supabase Auth listener & safe profiles sync
+  // Supabase Auth listener & safe profiles sync (with local trial session hydration fallback)
   useEffect(() => {
     let active = true;
 
-    const handleSignedInSession = async (session: any) => {
-      if (!active) return;
-      if (session?.user) {
-        setCurrentUser(session.user);
-        setIsAuthModalOpen(false);
-        await syncSupabaseUserProfile(session.user);
-        await loadSupabasePayments(session.user);
-      }
+    const handleSignedInSession = async (sessionUser: any) => {
+      if (!active || !sessionUser) return;
+      const saved = getSavedTrialSession();
+      const hydratedUser =
+        !sessionUser.email && saved?.email
+          ? {
+              ...sessionUser,
+              email: saved.email,
+              created_at: saved.trialStartedAt || sessionUser.created_at,
+              user_metadata: {
+                ...(sessionUser.user_metadata || {}),
+                email: saved.email,
+                trial_started_at: saved.trialStartedAt || sessionUser.user_metadata?.trial_started_at
+              }
+            }
+          : sessionUser;
+      setCurrentUser(hydratedUser);
+      setIsAuthModalOpen(false);
+      await syncSupabaseUserProfile(hydratedUser);
+      await loadSupabasePayments(hydratedUser);
     };
 
-    supabase.auth.getSession().then(({ data }) => {
-      if (data.session) {
-        handleSignedInSession(data.session);
+    supabase.auth.getSession().then(async ({ data }) => {
+      if (data.session?.user) {
+        await handleSignedInSession(data.session.user);
+      } else {
+        const saved = getSavedTrialSession();
+        if (saved && active) {
+          await handleSignedInSession({
+            id: saved.id,
+            email: saved.email,
+            created_at: saved.trialStartedAt || saved.created_at,
+            user_metadata: {
+              email: saved.email,
+              trial_started_at: saved.trialStartedAt || saved.created_at
+            }
+          });
+        }
       }
     });
 
     const { data: authListener } = supabase.auth.onAuthStateChange((event, session) => {
       if (session?.user) {
-        handleSignedInSession(session);
+        handleSignedInSession(session.user);
       } else if (event === 'SIGNED_OUT') {
+        clearSavedTrialSession();
         setCurrentUser(null);
         setUserProfile(null);
         setAdminPayments([]);
@@ -601,12 +683,12 @@ export default function App() {
     };
   }, []);
 
-  // Live 30s ticker for active 24-hour trial expiration & countdown
+  // Live 1s countdown ticker for active 24-hour trial
   useEffect(() => {
     if (!isTrialActive) return;
     const interval = setInterval(() => {
       setNowMs(Date.now() + serverClockOffsetMs);
-    }, 30000);
+    }, 1000);
     return () => clearInterval(interval);
   }, [isTrialActive, serverClockOffsetMs]);
 
@@ -690,18 +772,128 @@ export default function App() {
     setIsAuthModalOpen(true);
   };
 
+  const isRateLimitOrConfirmationIssue = (err: any): boolean => {
+    if (!err) return false;
+    const msg = String(err.message || '').toLowerCase();
+    const code = String(err.code || '').toLowerCase();
+    return (
+      err.status === 429 ||
+      code.includes('over_email_send_rate_limit') ||
+      code.includes('rate_limit') ||
+      msg.includes('rate limit') ||
+      msg.includes('too many requests') ||
+      msg.includes('confirmation email') ||
+      msg.includes('sending email') ||
+      msg.includes('email not confirmed') ||
+      msg.includes('smtp')
+    );
+  };
+
+  const startFallbackTrialSession = async (emailInput: string, existingUser?: any) => {
+    const trimmed = emailInput.trim();
+    const authoritativeNowMs = await fetchServerNowMs();
+    const trialStartedIso = existingUser?.created_at || new Date(authoritativeNowMs).toISOString();
+    let trialUser: any = existingUser || null;
+
+    if (!trialUser) {
+      try {
+        const { data: anonData, error: anonErr } = await supabase.auth.signInAnonymously({
+          options: {
+            data: {
+              email: trimmed,
+              trial_started_at: trialStartedIso,
+              display_name: trimmed.split('@')[0] || 'User'
+            }
+          }
+        });
+        const rawAnon = anonData?.session?.user ?? anonData?.user ?? null;
+        if (!anonErr && rawAnon) {
+          trialUser = {
+            ...rawAnon,
+            email: trimmed,
+            created_at: trialStartedIso,
+            user_metadata: {
+              ...(rawAnon.user_metadata || {}),
+              email: trimmed,
+              trial_started_at: trialStartedIso
+            }
+          };
+        }
+      } catch {
+        // Anonymous auth unavailable — fall through to local browser trial session
+      }
+    }
+
+    if (!trialUser) {
+      const localId = `trial-${(await sha256Hex(normalizeEmail(trimmed))).slice(0, 16)}`;
+      trialUser = {
+        id: localId,
+        email: trimmed,
+        created_at: trialStartedIso,
+        user_metadata: {
+          email: trimmed,
+          trial_started_at: trialStartedIso
+        }
+      };
+    } else if (!trialUser.email) {
+      trialUser = {
+        ...trialUser,
+        email: trimmed,
+        user_metadata: {
+          ...(trialUser.user_metadata || {}),
+          email: trimmed,
+          trial_started_at: trialStartedIso
+        }
+      };
+    }
+
+    saveTrialSession({
+      id: trialUser.id,
+      email: trimmed,
+      created_at: trialStartedIso,
+      trialStartedAt: trialStartedIso,
+      planTier: '24-Hour Free Trial',
+      subscriptionStatus: 'TrialActive'
+    });
+
+    setCurrentUser(trialUser);
+    await syncSupabaseUserProfile(trialUser);
+    await loadSupabasePayments(trialUser);
+    setNowMs(authoritativeNowMs);
+    setPreviewFreeMode(false);
+    setPendingTrialAfterAuth(false);
+    setAuthError('');
+    setAuthMessage('');
+    setIsAuthModalOpen(false);
+    if (!pendingPlanAfterAuth) {
+      setTrialNotice({
+        type: 'success',
+        message: '24-Hour Free Trial started! Full Growth features are unlocked for 24 hours.'
+      });
+      setCurrentView('dashboard');
+      setActiveTab('studio');
+    }
+  };
+
   const handleEmailAuth = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError('');
     setAuthMessage('');
     setAuthLoading(true);
+    const trimmedEmail = authEmail.trim();
     try {
       if (authMode === 'signin') {
         const { data, error } = await supabase.auth.signInWithPassword({
-          email: authEmail.trim(),
+          email: trimmedEmail,
           password: authPassword
         });
-        if (error) throw error;
+        if (error) {
+          if (isRateLimitOrConfirmationIssue(error)) {
+            await startFallbackTrialSession(trimmedEmail);
+            return;
+          }
+          throw error;
+        }
         if (data.user) {
           setCurrentUser(data.user);
           await syncSupabaseUserProfile(data.user);
@@ -715,7 +907,7 @@ export default function App() {
           setCurrentView('dashboard');
         }
       } else {
-        const normalized = normalizeEmail(authEmail);
+        const normalized = normalizeEmail(trimmedEmail);
         const emailHash = await sha256Hex(normalized);
         const fingerprint = await generateDeviceFingerprint();
 
@@ -756,7 +948,7 @@ export default function App() {
 
         const trialStartedIso = new Date().toISOString();
         const { data, error } = await supabase.auth.signUp({
-          email: authEmail.trim(),
+          email: trimmedEmail,
           password: authPassword,
           options: {
             emailRedirectTo: window.location.origin,
@@ -765,28 +957,66 @@ export default function App() {
             }
           }
         });
-        if (error) throw error;
 
-        const signedUpUser = data.session?.user || data.user;
-        if (signedUpUser) {
-          setCurrentUser(signedUpUser);
-          await syncSupabaseUserProfile(signedUpUser);
-          await loadSupabasePayments(signedUpUser);
-          setNowMs(Date.now() + serverClockOffsetMs);
-          setPreviewFreeMode(false);
-          setPendingTrialAfterAuth(false);
-          setIsAuthModalOpen(false);
-          if (!pendingPlanAfterAuth) {
-            setTrialNotice({
-              type: 'success',
-              message: '24-Hour Free Trial started! Welcome to your Ringlatch dashboard.'
-            });
-            setCurrentView('dashboard');
-            setActiveTab('studio');
+        if (error) {
+          if (isRateLimitOrConfirmationIssue(error)) {
+            await startFallbackTrialSession(trimmedEmail);
+            return;
           }
-        } else {
-          setIsAuthModalOpen(false);
+
+          const errMsg = String(error.message || '').toLowerCase();
+          if (errMsg.includes('already registered') || errMsg.includes('already exists')) {
+            const { data: loginData, error: loginErr } = await supabase.auth.signInWithPassword({
+              email: trimmedEmail,
+              password: authPassword
+            });
+            if (!loginErr && loginData.user) {
+              setCurrentUser(loginData.user);
+              await syncSupabaseUserProfile(loginData.user);
+              await loadSupabasePayments(loginData.user);
+              setIsAuthModalOpen(false);
+              if (!pendingPlanAfterAuth) {
+                setCurrentView('dashboard');
+              }
+              return;
+            }
+            setAuthMode('signin');
+            setAuthError('An account with this email already exists. Please log in with your password.');
+            return;
+          }
+
+          throw error;
+        }
+
+        // If email confirmation is pending (no session returned), seamlessly start anonymous/local trial session
+        if (!data.session) {
+          await startFallbackTrialSession(trimmedEmail, data.user || undefined);
+          return;
+        }
+
+        const signedUpUser = data.session.user;
+        saveTrialSession({
+          id: signedUpUser.id,
+          email: trimmedEmail,
+          created_at: signedUpUser.created_at || trialStartedIso,
+          trialStartedAt: signedUpUser.created_at || trialStartedIso,
+          planTier: '24-Hour Free Trial',
+          subscriptionStatus: 'TrialActive'
+        });
+        setCurrentUser(signedUpUser);
+        await syncSupabaseUserProfile(signedUpUser);
+        await loadSupabasePayments(signedUpUser);
+        setNowMs(Date.now() + serverClockOffsetMs);
+        setPreviewFreeMode(false);
+        setPendingTrialAfterAuth(false);
+        setIsAuthModalOpen(false);
+        if (!pendingPlanAfterAuth) {
+          setTrialNotice({
+            type: 'success',
+            message: '24-Hour Free Trial started! Full Growth features are unlocked for 24 hours.'
+          });
           setCurrentView('dashboard');
+          setActiveTab('studio');
         }
       }
     } catch (err: any) {
@@ -797,7 +1027,12 @@ export default function App() {
   };
 
   const handleSignOut = async () => {
-    await supabase.auth.signOut();
+    clearSavedTrialSession();
+    try {
+      await supabase.auth.signOut();
+    } catch {
+      // Ignore signOut errors for local sessions
+    }
     setCurrentUser(null);
     setUserProfile(null);
     setAdminPayments([]);
@@ -833,6 +1068,7 @@ export default function App() {
     const plan = { name: planName, priceUSD };
     if (!currentUser) {
       setPendingPlanAfterAuth(plan);
+      setAuthMode('signin');
       setAuthError('');
       setAuthMessage('');
       setIsAuthModalOpen(true);
@@ -877,24 +1113,42 @@ export default function App() {
     };
 
     try {
-      const { data: insertedPayment } = await supabase
-        .from('payments')
-        .insert(paymentPayload)
-        .select('*')
-        .maybeSingle();
+      let insertedPayment: any = null;
+      let updatedProfile: any = null;
+      try {
+        const paymentRes = await supabase
+          .from('payments')
+          .insert(paymentPayload)
+          .select('*')
+          .maybeSingle();
+        insertedPayment = paymentRes.data;
 
-      const { data: updatedProfile } = await updateProfileResilient(
-        currentUser.id,
-        {
-          plan_tier: selectedPlan.name,
-          subscription_status: 'Active',
-          last_payment_id: insertedPayment?.id || orderId
-        },
-        {
-          plan_tier: selectedPlan.name,
-          subscription_status: 'Active'
-        }
-      );
+        const profileRes = await updateProfileResilient(
+          currentUser.id,
+          {
+            plan_tier: selectedPlan.name,
+            subscription_status: 'Active',
+            last_payment_id: insertedPayment?.id || orderId
+          },
+          {
+            plan_tier: selectedPlan.name,
+            subscription_status: 'Active'
+          }
+        );
+        updatedProfile = profileRes.data;
+      } catch {
+        // Ignore DB errors when user is in a fallback trial session
+      }
+
+      const existingSaved = getSavedTrialSession();
+      if (existingSaved) {
+        saveTrialSession({
+          ...existingSaved,
+          planTier: selectedPlan.name,
+          subscriptionStatus: 'Active',
+          lastPaymentId: insertedPayment?.id || orderId
+        });
+      }
 
       if (updatedProfile) {
         setUserProfile(normalizeProfileRow(updatedProfile));
@@ -1885,13 +2139,22 @@ export default function App() {
                   <button
                     onClick={() =>
                       openCheckout(
-                        planLevel === 0 ? 'Ringlatch Growth Plan - $299/mo' : 'Ringlatch White Label Agency - $1499/mo',
-                        planLevel === 0 ? 299 : 1499
+                        planLevel === 0 || isTrialActive
+                          ? 'Ringlatch Growth Plan - $299/mo'
+                          : 'Ringlatch White Label Agency - $1499/mo',
+                        planLevel === 0 || isTrialActive ? 299 : 1499
                       )
                     }
-                    className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white font-semibold rounded-xl text-xs whitespace-nowrap transition-colors"
+                    className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white font-semibold rounded-xl text-xs whitespace-nowrap transition-colors flex items-center gap-1.5"
                   >
-                    {planLevel === 0 ? 'Upgrade & Unlock Now' : 'Upgrade / Switch Plan'}
+                    <CreditCard className="w-3.5 h-3.5" />
+                    <span>
+                      {isTrialActive
+                        ? 'Upgrade with PayPal'
+                        : planLevel === 0
+                          ? 'Upgrade & Unlock with PayPal'
+                          : 'Upgrade / Switch Plan'}
+                    </span>
                   </button>
                 </div>
               </div>
