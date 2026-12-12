@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://voxadesk-ai.vercel.app/sitemap.xml
+Sitemap: https://ringlatch.com/sitemap.xml

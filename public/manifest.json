@@ -1,8 +1,8 @@
 {
   "id": "/",
-  "name": "VoxaDesk AI",
-  "short_name": "VoxaDesk",
-  "description": "24/7 AI Voice Receptionist, Missed-Call SMS Recovery, and White-Label Agency Lead-Recovery Platform",
+  "name": "Ringlatch",
+  "short_name": "Ringlatch",
+  "description": "Ringlatch 24/7 AI Voice Receptionist, Missed-Call SMS & WhatsApp Recovery, and White-Label Agency Lead-Recovery Platform",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

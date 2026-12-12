@@ -34,30 +34,7 @@ import {
   Clock
 } from 'lucide-react';
 import { PayPalScriptProvider, PayPalButtons } from '@paypal/react-paypal-js';
-import {
-  auth,
-  db,
-  googleProvider,
-  signInWithPopup,
-  signInWithEmailAndPassword,
-  createUserWithEmailAndPassword,
-  signOut,
-  onAuthStateChanged,
-  doc,
-  getDoc,
-  setDoc,
-  updateDoc,
-  collection,
-  addDoc,
-  onSnapshot,
-  query,
-  where,
-  limit,
-  serverTimestamp,
-  writeBatch,
-  OperationType,
-  handleFirestoreError
-} from './firebase';
+import { supabase } from './supabase';
 
 const TRIAL_DURATION_MS = 24 * 60 * 60 * 1000;
 
@@ -100,7 +77,7 @@ async function generateDeviceFingerprint(): Promise<string> {
       ctx.fillStyle = '#0F172A';
       ctx.fillRect(0, 0, 240, 60);
       ctx.fillStyle = '#4F46E5';
-      ctx.fillText('VoxaDeskAI-FP-24H', 8, 8);
+      ctx.fillText('Ringlatch-FP-24H', 8, 8);
       ctx.strokeStyle = '#10B981';
       ctx.beginPath();
       ctx.arc(190, 30, 16, 0, Math.PI * 2);
@@ -143,16 +120,47 @@ async function generateDeviceFingerprint(): Promise<string> {
   return sha256Hex(signals);
 }
 
-function getTrialStartMs(profile: any): number | null {
-  const raw = profile?.trialStartedAt;
+function getTrialStartMs(profile: any, user?: any): number | null {
+  const raw =
+    profile?.trial_started_at ??
+    profile?.trialStartedAt ??
+    user?.user_metadata?.trial_started_at ??
+    user?.created_at;
   if (!raw) return null;
-  if (typeof raw?.toMillis === 'function') return raw.toMillis();
-  if (typeof raw?.seconds === 'number') return raw.seconds * 1000;
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  if (raw instanceof Date) return raw.getTime();
   if (typeof raw === 'string') {
     const parsed = Date.parse(raw);
     return Number.isNaN(parsed) ? null : parsed;
   }
   return null;
+}
+
+function isMissingColumnError(err: any): boolean {
+  const code = String(err?.code || '');
+  const msg = String(err?.message || '').toLowerCase();
+  return code === 'PGRST204' || code === '42703' || msg.includes('column');
+}
+
+function normalizeProfileRow(row: any) {
+  if (!row) return null;
+  const email = row.email ?? '';
+  return {
+    ...row,
+    uid: row.id ?? row.uid,
+    email,
+    displayName: row.display_name ?? row.displayName ?? (email ? email.split('@')[0] : 'User'),
+    normalizedEmail: row.normalized_email ?? row.normalizedEmail ?? (email ? normalizeEmail(email) : ''),
+    emailHash: row.email_hash ?? row.emailHash ?? '',
+    authProvider: row.auth_provider ?? row.authProvider ?? '',
+    deviceFingerprint: row.device_fingerprint ?? row.deviceFingerprint ?? '',
+    planTier: row.plan_tier ?? row.planTier ?? 'Free',
+    subscriptionStatus: row.subscription_status ?? row.subscriptionStatus ?? 'NotStarted',
+    isAdmin: Boolean(row.is_admin ?? row.isAdmin),
+    trialStartedAt: row.trial_started_at ?? row.trialStartedAt ?? null,
+    trialExpiresAt: row.trial_expires_at ?? row.trialExpiresAt ?? null,
+    lastPaymentId: row.last_payment_id ?? row.lastPaymentId ?? null
+  };
 }
 
 function formatRemainingTime(ms: number): string {
@@ -191,14 +199,16 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<'command' | 'studio' | 'leads' | 'agency' | 'payments' | 'settings'>('command');
   const [selectedCurrency, setSelectedCurrency] = useState(CURRENCIES[0]);
 
-  // Firebase Auth State
+  // Supabase Auth State
   const [currentUser, setCurrentUser] = useState<any>(null);
   const [userProfile, setUserProfile] = useState<any>(null);
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
-  const [authMode, setAuthMode] = useState<'signin' | 'signup'>('signin');
+  const [authMode, setAuthMode] = useState<'signin' | 'signup'>('signup');
   const [authEmail, setAuthEmail] = useState('');
   const [authPassword, setAuthPassword] = useState('');
+  const [authLoading, setAuthLoading] = useState(false);
   const [authError, setAuthError] = useState('');
+  const [authMessage, setAuthMessage] = useState('');
 
   // Checkout & 24-Hour Trial State
   const [isCheckoutOpen, setIsCheckoutOpen] = useState(false);
@@ -207,6 +217,7 @@ export default function App() {
   const [pendingTrialAfterAuth, setPendingTrialAfterAuth] = useState(false);
   const [trialLoading, setTrialLoading] = useState(false);
   const [trialNotice, setTrialNotice] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+  const [serverClockOffsetMs, setServerClockOffsetMs] = useState(0);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [checkoutSuccess, setCheckoutSuccess] = useState(false);
   const [checkoutReceipt, setCheckoutReceipt] = useState<{
@@ -257,7 +268,7 @@ export default function App() {
     { id: '4', name: 'Serenity Med-Spa', industry: 'Med-Spa', status: 'Active', revenue: 19600, calls: 96 }
   ]);
 
-  // Firestore Payments State
+  // Supabase Billing / Payments State
   const [adminPayments, setAdminPayments] = useState<any[]>([]);
 
   // Voice & SMS Receptionist Studio State
@@ -276,11 +287,11 @@ export default function App() {
 
   // Derive 24-Hour Trial & Paid Entitlement Level (0 = Locked/Expired, 1 = 24h Trial or Growth, 2 = Scale, 3 = White-Label Agency)
   const isAdmin = currentUser?.email === 'dentoneolls@gmail.com' || userProfile?.isAdmin === true;
-  const isGoogleUser = Boolean(currentUser?.providerData?.some((p: any) => p.providerId === 'google.com'));
-  const trialStartMs = getTrialStartMs(userProfile);
+  const trialStartMs = getTrialStartMs(userProfile, currentUser);
   const trialElapsedMs = trialStartMs !== null ? Math.max(0, nowMs - trialStartMs) : null;
   const isTrialActive =
-    userProfile?.subscriptionStatus === 'TrialActive' &&
+    (userProfile?.subscriptionStatus === 'TrialActive' ||
+      (trialStartMs !== null && userProfile?.subscriptionStatus !== 'Active')) &&
     trialStartMs !== null &&
     trialElapsedMs !== null &&
     trialElapsedMs < TRIAL_DURATION_MS;
@@ -297,7 +308,7 @@ export default function App() {
     if (isAdmin) return 3;
     if (userProfile?.subscriptionStatus === 'Active') {
       const tier = (userProfile.planTier || '').toLowerCase();
-      if (tier.includes('white-label') || tier.includes('agency')) return 3;
+      if (tier.includes('white label') || tier.includes('white-label') || tier.includes('agency')) return 3;
       if (tier.includes('scale')) return 2;
       if (tier.includes('growth')) return 1;
     }
@@ -318,7 +329,216 @@ export default function App() {
     return Math.round(plan.priceUSD * rate).toFixed(2);
   };
 
-  // Check whether server-side PayPal REST secret is configured
+  const fetchServerNowMs = async (): Promise<number> => {
+    try {
+      const res = await fetch('/api/server-time');
+      if (res.ok) {
+        const data = await res.json();
+        if (typeof data?.nowMs === 'number') {
+          setServerClockOffsetMs(data.nowMs - Date.now());
+          setNowMs(data.nowMs);
+          return data.nowMs;
+        }
+      }
+    } catch {
+      // Fallback to offset-adjusted local clock
+    }
+    return Date.now() + serverClockOffsetMs;
+  };
+
+  const upsertProfileResilient = async (
+    userId: string,
+    fullFields: Record<string, any>,
+    coreFields: Record<string, any>
+  ) => {
+    const first = await supabase
+      .from('profiles')
+      .upsert({ id: userId, ...fullFields }, { onConflict: 'id' })
+      .select('*')
+      .maybeSingle();
+
+    if (!first.error) return first;
+
+    if (isMissingColumnError(first.error)) {
+      return supabase
+        .from('profiles')
+        .upsert({ id: userId, ...coreFields }, { onConflict: 'id' })
+        .select('*')
+        .maybeSingle();
+    }
+
+    return first;
+  };
+
+  const updateProfileResilient = async (
+    userId: string,
+    fullFields: Record<string, any>,
+    coreFields: Record<string, any>
+  ) => {
+    const first = await supabase
+      .from('profiles')
+      .update(fullFields)
+      .eq('id', userId)
+      .select('*')
+      .maybeSingle();
+
+    if (!first.error) return first;
+
+    if (isMissingColumnError(first.error)) {
+      return supabase
+        .from('profiles')
+        .update(coreFields)
+        .eq('id', userId)
+        .select('*')
+        .maybeSingle();
+    }
+
+    return first;
+  };
+
+  const syncSupabaseUserProfile = async (user: any) => {
+    const isAdminUser = user.email === 'dentoneolls@gmail.com';
+    const rawEmail = user.email || '';
+    const normEmail = normalizeEmail(rawEmail);
+    const eHash = normEmail ? await sha256Hex(normEmail) : '';
+    const trialStartedIso =
+      user.user_metadata?.trial_started_at || user.created_at || new Date().toISOString();
+    const trialStartedMs = Date.parse(trialStartedIso);
+    const trialExpiresIso = Number.isNaN(trialStartedMs)
+      ? new Date(Date.now() + TRIAL_DURATION_MS).toISOString()
+      : new Date(trialStartedMs + TRIAL_DURATION_MS).toISOString();
+    const displayName =
+      user.user_metadata?.full_name ||
+      user.user_metadata?.name ||
+      rawEmail.split('@')[0] ||
+      'User';
+
+    const defaultPlanTier = isAdminUser
+      ? 'Ringlatch White Label Agency - $1499/mo'
+      : '24-Hour Free Trial';
+    const defaultStatus = isAdminUser ? 'Active' : 'TrialActive';
+
+    const localSessionProfile = normalizeProfileRow({
+      id: user.id,
+      email: rawEmail,
+      normalized_email: normEmail,
+      email_hash: eHash,
+      auth_provider: 'email',
+      display_name: displayName,
+      plan_tier: defaultPlanTier,
+      subscription_status: defaultStatus,
+      is_admin: isAdminUser,
+      trial_started_at: trialStartedIso,
+      trial_expires_at: trialExpiresIso,
+      created_at: user.created_at || trialStartedIso
+    });
+
+    try {
+      const { data: existingRow, error: selectError } = await supabase
+        .from('profiles')
+        .select('*')
+        .eq('id', user.id)
+        .maybeSingle();
+
+      if (selectError) {
+        setUserProfile(localSessionProfile);
+        return localSessionProfile;
+      }
+
+      if (existingRow) {
+        const normalized = normalizeProfileRow({
+          ...existingRow,
+          trial_started_at: existingRow.trial_started_at ?? trialStartedIso,
+          trial_expires_at: existingRow.trial_expires_at ?? trialExpiresIso
+        });
+        setUserProfile(normalized);
+        return normalized;
+      }
+
+      const fingerprint = await generateDeviceFingerprint();
+      const fullFields = {
+        email: rawEmail,
+        normalized_email: normEmail,
+        email_hash: eHash,
+        auth_provider: 'email',
+        device_fingerprint: fingerprint,
+        display_name: displayName,
+        plan_tier: defaultPlanTier,
+        subscription_status: defaultStatus,
+        is_admin: isAdminUser,
+        trial_started_at: trialStartedIso,
+        trial_expires_at: trialExpiresIso,
+        created_at: user.created_at || trialStartedIso
+      };
+
+      const coreFields = {
+        email: rawEmail,
+        plan_tier: defaultPlanTier,
+        subscription_status: defaultStatus,
+        trial_started_at: trialStartedIso,
+        trial_expires_at: trialExpiresIso
+      };
+
+      const { data: insertedRow, error: upsertError } = await upsertProfileResilient(
+        user.id,
+        fullFields,
+        coreFields
+      );
+
+      if (upsertError || !insertedRow) {
+        setUserProfile(localSessionProfile);
+        return localSessionProfile;
+      }
+
+      const normalized = normalizeProfileRow({
+        ...insertedRow,
+        trial_started_at: insertedRow.trial_started_at ?? trialStartedIso,
+        trial_expires_at: insertedRow.trial_expires_at ?? trialExpiresIso
+      });
+      setUserProfile(normalized);
+      return normalized;
+    } catch {
+      setUserProfile(localSessionProfile);
+      return localSessionProfile;
+    }
+  };
+
+  const loadSupabasePayments = async (user: any) => {
+    if (!user) {
+      setAdminPayments([]);
+      return;
+    }
+    const isAdminUser = user.email === 'dentoneolls@gmail.com';
+    try {
+      const baseQuery = supabase.from('payments').select('*').limit(50);
+      const { data, error } = isAdminUser
+        ? await baseQuery
+        : await baseQuery.eq('user_id', user.id);
+
+      if (error || !Array.isArray(data)) {
+        setAdminPayments([]);
+        return;
+      }
+      const mapped = data.map((row: any) => ({
+        id: row.id,
+        userId: row.user_id ?? row.userId,
+        userEmail: row.user_email ?? row.userEmail ?? user.email,
+        plan: row.plan ?? row.plan_tier,
+        code: row.code ?? row.paypal_order_id ?? row.paypalOrderId,
+        paypalOrderId: row.paypal_order_id ?? row.paypalOrderId ?? row.code,
+        amountPaid: row.amount_paid ?? row.amountPaid,
+        currency: row.currency || 'USD',
+        status: row.status || 'completed',
+        createdAt: row.created_at ?? row.createdAt ?? row.date ?? ''
+      }));
+      mapped.sort((a: any, b: any) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+      setAdminPayments(mapped);
+    } catch {
+      setAdminPayments([]);
+    }
+  };
+
+  // Check PayPal server status & sync authoritative UTC server clock on mount
   useEffect(() => {
     fetch('/api/paypal/status')
       .then((res) => (res.ok ? res.json() : null))
@@ -328,74 +548,34 @@ export default function App() {
         }
       })
       .catch(() => {});
+
+    fetchServerNowMs();
   }, []);
 
-  // Auth listener & Firestore sync
+  // Supabase Auth listener & safe profiles sync
   useEffect(() => {
-    let unsubscribePayments: (() => void) | undefined;
+    let active = true;
 
-    const unsubscribeAuth = onAuthStateChanged(auth, async (user) => {
-      if (unsubscribePayments) {
-        unsubscribePayments();
-        unsubscribePayments = undefined;
+    const handleSignedInSession = async (session: any) => {
+      if (!active) return;
+      if (session?.user) {
+        setCurrentUser(session.user);
+        setIsAuthModalOpen(false);
+        await syncSupabaseUserProfile(session.user);
+        await loadSupabasePayments(session.user);
       }
+    };
 
-      if (user) {
-        setCurrentUser(user);
-        const userRef = doc(db, 'users', user.uid);
-        const isAdminUser = user.email === 'dentoneolls@gmail.com';
+    supabase.auth.getSession().then(({ data }) => {
+      if (data.session) {
+        handleSignedInSession(data.session);
+      }
+    });
 
-        try {
-          const userSnap = await getDoc(userRef);
-          if (userSnap.exists()) {
-            setUserProfile(userSnap.data());
-          } else {
-            const rawEmail = user.email || '';
-            const normEmail = normalizeEmail(rawEmail);
-            const eHash = await sha256Hex(normEmail);
-            const providerId = user.providerData?.some((p) => p.providerId === 'google.com')
-              ? 'google.com'
-              : user.providerData?.[0]?.providerId || 'password';
-
-            const newProfile = {
-              uid: user.uid,
-              email: rawEmail,
-              normalizedEmail: normEmail,
-              emailHash: eHash,
-              authProvider: providerId,
-              displayName: user.displayName || rawEmail.split('@')[0] || 'User',
-              planTier: isAdminUser ? 'White-Label Agency ($1,499/mo)' : 'Free',
-              subscriptionStatus: isAdminUser ? 'Active' : 'NotStarted',
-              isAdmin: isAdminUser,
-              createdAt: new Date().toISOString()
-            };
-            await setDoc(userRef, newProfile);
-            setUserProfile(newProfile);
-          }
-        } catch (err) {
-          console.error('User profile sync error:', err);
-        }
-
-        // Fetch payments scoped securely by role (Admin sees all; user sees only own)
-        const paymentsQuery = isAdminUser
-          ? query(collection(db, 'payments'), limit(50))
-          : query(collection(db, 'payments'), where('userId', '==', user.uid), limit(50));
-
-        unsubscribePayments = onSnapshot(
-          paymentsQuery,
-          (snapshot) => {
-            const pList: any[] = [];
-            snapshot.forEach((docSnap) => {
-              pList.push({ id: docSnap.id, ...docSnap.data() });
-            });
-            pList.sort((a, b) => (b.createdAt || b.date || '').localeCompare(a.createdAt || a.date || ''));
-            setAdminPayments(pList);
-          },
-          (error) => {
-            console.debug('Firestore payments listener note:', error.message);
-          }
-        );
-      } else {
+    const { data: authListener } = supabase.auth.onAuthStateChange((event, session) => {
+      if (session?.user) {
+        handleSignedInSession(session);
+      } else if (event === 'SIGNED_OUT') {
         setCurrentUser(null);
         setUserProfile(null);
         setAdminPayments([]);
@@ -415,8 +595,8 @@ export default function App() {
     setIsInstalled(isStandalone);
 
     return () => {
-      unsubscribeAuth();
-      if (unsubscribePayments) unsubscribePayments();
+      active = false;
+      authListener.subscription.unsubscribe();
       window.removeEventListener('beforeinstallprompt', handleBeforeInstall);
     };
   }, []);
@@ -425,10 +605,10 @@ export default function App() {
   useEffect(() => {
     if (!isTrialActive) return;
     const interval = setInterval(() => {
-      setNowMs(Date.now());
+      setNowMs(Date.now() + serverClockOffsetMs);
     }, 30000);
     return () => clearInterval(interval);
-  }, [isTrialActive]);
+  }, [isTrialActive, serverClockOffsetMs]);
 
   // Open pending checkout automatically after sign-in
   useEffect(() => {
@@ -442,136 +622,47 @@ export default function App() {
     }
   }, [currentUser, pendingPlanAfterAuth]);
 
-  // Start 24-Hour Free Trial with strict Google Sign-In, normalized Gmail +alias check & browser fingerprint lock
-  const activate24HourTrialForGoogleUser = async (userObj: any) => {
+  // Activate or enter 24-Hour Free Trial tracked via user.created_at & safe profiles sync
+  const activate24HourTrialForUser = async (userObj: any) => {
     setTrialLoading(true);
     setTrialNotice(null);
     try {
-      const hasGoogleProvider = Boolean(
-        userObj?.providerData?.some((p: any) => p.providerId === 'google.com')
-      );
-      if (!hasGoogleProvider || !userObj?.emailVerified) {
-        setTrialNotice({
-          type: 'error',
-          message: 'Please sign in with a verified Google account to start your 24-hour free trial.'
-        });
-        return;
-      }
+      const profile = await syncSupabaseUserProfile(userObj);
+      const authoritativeNowMs = await fetchServerNowMs();
 
-      const userRef = doc(db, 'users', userObj.uid);
-      let profileSnap = await getDoc(userRef);
-      let existingProfile = profileSnap.exists() ? profileSnap.data() : null;
-
-      if (!existingProfile) {
-        const rawEmail = userObj.email || '';
-        const normEmailInit = normalizeEmail(rawEmail);
-        const eHashInit = await sha256Hex(normEmailInit);
-        const isAdminUser = rawEmail === 'dentoneolls@gmail.com';
-        const initialProfile = {
-          uid: userObj.uid,
-          email: rawEmail,
-          normalizedEmail: normEmailInit,
-          emailHash: eHashInit,
-          authProvider: 'google.com',
-          displayName: userObj.displayName || rawEmail.split('@')[0] || 'User',
-          planTier: isAdminUser ? 'White-Label Agency ($1,499/mo)' : 'Free',
-          subscriptionStatus: isAdminUser ? 'Active' : 'NotStarted',
-          isAdmin: isAdminUser,
-          createdAt: new Date().toISOString()
-        };
-        await setDoc(userRef, initialProfile);
-        existingProfile = initialProfile;
-      }
-
-      if (existingProfile.subscriptionStatus === 'Active') {
+      if (profile?.subscriptionStatus === 'Active') {
         setTrialNotice({
           type: 'success',
-          message: `Your account already has an active paid plan (${existingProfile.planTier}).`
+          message: `Your account already has an active paid plan (${profile.planTier}).`
         });
+        setCurrentView('dashboard');
+        setActiveTab('studio');
         return;
       }
 
-      if (existingProfile.trialStartedAt) {
-        const startedMs = getTrialStartMs(existingProfile);
-        const stillValid = startedMs !== null && Date.now() - startedMs < TRIAL_DURATION_MS;
-        setTrialNotice({
-          type: stillValid ? 'success' : 'error',
-          message: stillValid
-            ? `Your 24-hour free trial is already active (${formatRemainingTime(TRIAL_DURATION_MS - (Date.now() - startedMs!))}).`
-            : 'Your 24-hour free trial has already been used and expired. Upgrade with PayPal to continue.'
-        });
-        return;
-      }
+      const startedMs = getTrialStartMs(profile, userObj) ?? authoritativeNowMs;
+      const elapsedMs = Math.max(0, authoritativeNowMs - startedMs);
+      const stillValid = elapsedMs < TRIAL_DURATION_MS;
 
-      const normalized = normalizeEmail(userObj.email || '');
-      const emailHash = await sha256Hex(normalized);
-      const fingerprint = await generateDeviceFingerprint();
-
-      const [emailLockSnap, deviceLockSnap] = await Promise.all([
-        getDoc(doc(db, 'trialEmails', emailHash)),
-        getDoc(doc(db, 'trialDevices', fingerprint))
-      ]);
-
-      if (emailLockSnap.exists()) {
-        setTrialNotice({
-          type: 'error',
-          message:
-            'A 24-hour free trial has already been claimed with this email address (Gmail +aliases and dot variations are blocked). Upgrade via PayPal to unlock.'
-        });
-        return;
-      }
-
-      if (deviceLockSnap.exists()) {
-        setTrialNotice({
-          type: 'error',
-          message:
-            'This browser/device has already claimed a 24-hour free trial. Only one free trial is permitted per device. Upgrade via PayPal to unlock.'
-        });
-        return;
-      }
-
-      const expiresIso = new Date(Date.now() + TRIAL_DURATION_MS).toISOString();
-      const batch = writeBatch(db);
-      batch.set(doc(db, 'trialEmails', emailHash), {
-        emailHash,
-        userId: userObj.uid,
-        claimedAt: serverTimestamp()
-      });
-      batch.set(doc(db, 'trialDevices', fingerprint), {
-        fingerprint,
-        userId: userObj.uid,
-        claimedAt: serverTimestamp()
-      });
-      batch.update(userRef, {
-        planTier: '24-Hour Free Trial',
-        subscriptionStatus: 'TrialActive',
-        normalizedEmail: normalized,
-        emailHash,
-        authProvider: 'google.com',
-        deviceFingerprint: fingerprint,
-        trialStartedAt: serverTimestamp(),
-        trialExpiresAt: expiresIso
-      });
-      await batch.commit();
-
-      const refreshedSnap = await getDoc(userRef);
-      if (refreshedSnap.exists()) {
-        setUserProfile(refreshedSnap.data());
-      }
-      setNowMs(Date.now());
+      setNowMs(authoritativeNowMs);
       setPreviewFreeMode(false);
-      setTrialNotice({
-        type: 'success',
-        message: '24-Hour Free Trial activated! All Growth automation features are unlocked for 24 hours.'
-      });
+
+      if (stillValid) {
+        setTrialNotice({
+          type: 'success',
+          message: `24-Hour Free Trial active (${formatRemainingTime(TRIAL_DURATION_MS - elapsedMs)}). Growth automation features are unlocked!`
+        });
+      } else {
+        setTrialNotice({
+          type: 'error',
+          message: 'Your 24-hour free trial has expired. Upgrade with PayPal to unlock all features.'
+        });
+      }
       setCurrentView('dashboard');
       setActiveTab('studio');
-    } catch (err: any) {
-      console.error('Trial activation error:', err);
-      setTrialNotice({
-        type: 'error',
-        message: 'Unable to activate 24-hour free trial. Please verify your Google Sign-In or upgrade with PayPal.'
-      });
+    } catch {
+      setCurrentView('dashboard');
+      setActiveTab('studio');
     } finally {
       setTrialLoading(false);
     }
@@ -579,62 +670,137 @@ export default function App() {
 
   const handleStart24HourTrial = async () => {
     setTrialNotice(null);
-    if (!currentUser || !isGoogleUser) {
+    if (!currentUser) {
       setPendingTrialAfterAuth(true);
+      setAuthMode('signup');
       setAuthError('');
-      try {
-        const cred = await signInWithPopup(auth, googleProvider);
-        setIsAuthModalOpen(false);
-        setPendingTrialAfterAuth(false);
-        await activate24HourTrialForGoogleUser(cred.user);
-      } catch (err: any) {
-        setPendingTrialAfterAuth(false);
-        setIsAuthModalOpen(true);
-        setAuthError(
-          err?.message || 'Google Sign-In is required to start the 24-hour free trial.'
-        );
-      }
+      setAuthMessage('');
+      setIsAuthModalOpen(true);
       return;
     }
 
-    await activate24HourTrialForGoogleUser(currentUser);
+    await activate24HourTrialForUser(currentUser);
   };
 
-  const handleGoogleSignIn = async () => {
+  const openSignInModal = (mode: 'signin' | 'signup' = 'signin') => {
+    setPendingTrialAfterAuth(false);
+    setAuthMode(mode);
     setAuthError('');
-    try {
-      const cred = await signInWithPopup(auth, googleProvider);
-      setIsAuthModalOpen(false);
-      if (pendingTrialAfterAuth) {
-        setPendingTrialAfterAuth(false);
-        await activate24HourTrialForGoogleUser(cred.user);
-      }
-    } catch (err: any) {
-      setAuthError(err.message || 'Google sign-in failed.');
-    }
+    setAuthMessage('');
+    setIsAuthModalOpen(true);
   };
 
   const handleEmailAuth = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError('');
-    if (pendingTrialAfterAuth) {
-      setAuthError('Google Sign-In is required to start the 24-hour free trial. Please click "Continue with Google" above.');
-      return;
-    }
+    setAuthMessage('');
+    setAuthLoading(true);
     try {
       if (authMode === 'signin') {
-        await signInWithEmailAndPassword(auth, authEmail, authPassword);
+        const { data, error } = await supabase.auth.signInWithPassword({
+          email: authEmail.trim(),
+          password: authPassword
+        });
+        if (error) throw error;
+        if (data.user) {
+          setCurrentUser(data.user);
+          await syncSupabaseUserProfile(data.user);
+          await loadSupabasePayments(data.user);
+        }
+        setIsAuthModalOpen(false);
+        if (pendingTrialAfterAuth && data.user) {
+          setPendingTrialAfterAuth(false);
+          await activate24HourTrialForUser(data.user);
+        } else if (!pendingPlanAfterAuth) {
+          setCurrentView('dashboard');
+        }
       } else {
-        await createUserWithEmailAndPassword(auth, authEmail, authPassword);
+        const normalized = normalizeEmail(authEmail);
+        const emailHash = await sha256Hex(normalized);
+        const fingerprint = await generateDeviceFingerprint();
+
+        // Optional anti-abuse check when profiles table exists (never blocks signup if table missing)
+        try {
+          const { data: emailMatches, error: emailErr } = await supabase
+            .from('profiles')
+            .select('id, trial_started_at')
+            .eq('email_hash', emailHash)
+            .not('trial_started_at', 'is', null)
+            .limit(1);
+
+          if (!emailErr && Array.isArray(emailMatches) && emailMatches.length > 0) {
+            setAuthError(
+              'A 24-hour free trial has already been claimed with this email address. Please log in or upgrade with PayPal.'
+            );
+            setAuthLoading(false);
+            return;
+          }
+
+          const { data: deviceMatches, error: deviceErr } = await supabase
+            .from('profiles')
+            .select('id, trial_started_at')
+            .eq('device_fingerprint', fingerprint)
+            .not('trial_started_at', 'is', null)
+            .limit(1);
+
+          if (!deviceErr && Array.isArray(deviceMatches) && deviceMatches.length > 0) {
+            setAuthError(
+              'This browser/device has already claimed a 24-hour free trial. Please log in or upgrade with PayPal.'
+            );
+            setAuthLoading(false);
+            return;
+          }
+        } catch {
+          // Ignore missing profiles table or query errors safely
+        }
+
+        const trialStartedIso = new Date().toISOString();
+        const { data, error } = await supabase.auth.signUp({
+          email: authEmail.trim(),
+          password: authPassword,
+          options: {
+            emailRedirectTo: window.location.origin,
+            data: {
+              trial_started_at: trialStartedIso
+            }
+          }
+        });
+        if (error) throw error;
+
+        const signedUpUser = data.session?.user || data.user;
+        if (signedUpUser) {
+          setCurrentUser(signedUpUser);
+          await syncSupabaseUserProfile(signedUpUser);
+          await loadSupabasePayments(signedUpUser);
+          setNowMs(Date.now() + serverClockOffsetMs);
+          setPreviewFreeMode(false);
+          setPendingTrialAfterAuth(false);
+          setIsAuthModalOpen(false);
+          if (!pendingPlanAfterAuth) {
+            setTrialNotice({
+              type: 'success',
+              message: '24-Hour Free Trial started! Welcome to your Ringlatch dashboard.'
+            });
+            setCurrentView('dashboard');
+            setActiveTab('studio');
+          }
+        } else {
+          setIsAuthModalOpen(false);
+          setCurrentView('dashboard');
+        }
       }
-      setIsAuthModalOpen(false);
     } catch (err: any) {
-      setAuthError(err.message || 'Authentication failed.');
+      setAuthError(err?.message || 'Authentication failed. Please check your email and password.');
+    } finally {
+      setAuthLoading(false);
     }
   };
 
   const handleSignOut = async () => {
-    await signOut(auth);
+    await supabase.auth.signOut();
+    setCurrentUser(null);
+    setUserProfile(null);
+    setAdminPayments([]);
     setPreviewFreeMode(false);
     setTrialNotice(null);
     setPendingTrialAfterAuth(false);
@@ -667,6 +833,8 @@ export default function App() {
     const plan = { name: planName, priceUSD };
     if (!currentUser) {
       setPendingPlanAfterAuth(plan);
+      setAuthError('');
+      setAuthMessage('');
       setIsAuthModalOpen(true);
       return;
     }
@@ -677,7 +845,7 @@ export default function App() {
     setPaypalError('');
   };
 
-  // Real PayPal Payment Capture Success -> Record in Firestore & Unlock Paid Features
+  // Real PayPal Payment Capture Success -> Record in Supabase & Unlock Paid Features
   const handlePayPalSuccess = async (details: any) => {
     if (!currentUser || !selectedPlan) return;
     if (details?.status && details.status !== 'COMPLETED') {
@@ -690,40 +858,70 @@ export default function App() {
     const amountPaid = Number(getPayPalAmount(selectedPlan));
     const kesRate = CURRENCIES.find((c) => c.code === 'KES')?.rate || 130;
     const amountKES = Math.round(selectedPlan.priceUSD * kesRate);
+    const nowIso = new Date().toISOString();
 
     const paymentPayload = {
-      userId: currentUser.uid,
-      userEmail: currentUser.email || payerEmail,
+      user_id: currentUser.id,
+      user_email: currentUser.email || payerEmail,
       plan: selectedPlan.name,
       code: orderId,
-      paymentMethod: 'paypal',
-      paypalOrderId: orderId,
-      payerEmail,
-      amountPaid,
+      payment_method: 'paypal',
+      paypal_order_id: orderId,
+      payer_email: payerEmail,
+      amount_paid: amountPaid,
       currency: paypalCurrency,
-      amountKES,
+      amount_kes: amountKES,
       status: 'completed',
-      date: new Date().toISOString().split('T')[0],
-      createdAt: new Date().toISOString()
+      date: nowIso.split('T')[0],
+      created_at: nowIso
     };
 
     try {
-      const paymentRef = await addDoc(collection(db, 'payments'), paymentPayload);
+      const { data: insertedPayment } = await supabase
+        .from('payments')
+        .insert(paymentPayload)
+        .select('*')
+        .maybeSingle();
 
-      // Update user profile in Firestore (verified by firestore.rules via lastPaymentId)
-      const userRef = doc(db, 'users', currentUser.uid);
-      await updateDoc(userRef, {
-        planTier: selectedPlan.name,
-        subscriptionStatus: 'Active',
-        lastPaymentId: paymentRef.id
-      });
+      const { data: updatedProfile } = await updateProfileResilient(
+        currentUser.id,
+        {
+          plan_tier: selectedPlan.name,
+          subscription_status: 'Active',
+          last_payment_id: insertedPayment?.id || orderId
+        },
+        {
+          plan_tier: selectedPlan.name,
+          subscription_status: 'Active'
+        }
+      );
 
-      setUserProfile((prev: any) => ({
-        ...prev,
-        planTier: selectedPlan.name,
-        subscriptionStatus: 'Active',
-        lastPaymentId: paymentRef.id
-      }));
+      if (updatedProfile) {
+        setUserProfile(normalizeProfileRow(updatedProfile));
+      } else {
+        setUserProfile((prev: any) => ({
+          ...prev,
+          planTier: selectedPlan.name,
+          subscriptionStatus: 'Active',
+          lastPaymentId: orderId
+        }));
+      }
+
+      setAdminPayments((prev) => [
+        {
+          id: insertedPayment?.id || orderId,
+          userId: currentUser.id,
+          userEmail: currentUser.email || payerEmail,
+          plan: selectedPlan.name,
+          paypalOrderId: orderId,
+          amountPaid,
+          currency: paypalCurrency,
+          status: 'completed',
+          createdAt: nowIso
+        },
+        ...prev
+      ]);
+
       setPreviewFreeMode(false);
       setCheckoutReceipt({
         transactionId: orderId,
@@ -731,8 +929,8 @@ export default function App() {
         amountLabel: `${amountPaid} ${paypalCurrency}`
       });
       setCheckoutSuccess(true);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'payments / users');
+    } catch {
+      setPaypalError('Payment captured by PayPal, please refresh to sync your plan status.');
     }
   };
 
@@ -769,14 +967,14 @@ export default function App() {
           { sender: 'system', text: 'WhatsApp & SMS Dual-Channel Detected: +254 712 345 678 (WhatsApp active in Africa / UK / Europe)' },
           { sender: 'client', text: 'Hi, I missed your call.' },
           { sender: 'ai', text: data.aiReply || `Hello! This is ${simBusiness} AI assistant. Secure your spot instantly with our $50 consultation deposit link below:` },
-          { sender: 'ai', text: `Deposit Link: pay.voxadesk.ai/dep/${Math.random().toString(36).substring(7)}` }
+          { sender: 'ai', text: `Deposit Link: pay.ringlatch.com/dep/${Math.random().toString(36).substring(7)}` }
         ]);
       } catch {
         setAiChatLogs([
           { sender: 'system', text: 'WhatsApp & SMS Dual-Channel Dispatched (<3 seconds)' },
           { sender: 'client', text: 'Hi, I missed your call.' },
           { sender: 'ai', text: `Hello from ${simBusiness}! Here is your 1-click booking deposit link to lock in your appointment:` },
-          { sender: 'ai', text: 'Deposit Link: pay.voxadesk.ai/dep/apex-99' }
+          { sender: 'ai', text: 'Deposit Link: pay.ringlatch.com/dep/apex-99' }
         ]);
       }
       setSimulating(false);
@@ -841,14 +1039,14 @@ export default function App() {
       <h3 className="text-xl font-bold text-white mb-2">{title}</h3>
       <p className="text-xs text-slate-300 leading-relaxed mb-6">{description}</p>
       <div className="flex flex-col sm:flex-row items-center justify-center gap-3">
-        {!isTrialExpired && !userProfile?.trialStartedAt && requiredPriceUSD === 299 && (
+        {!isTrialExpired && !currentUser && requiredPriceUSD === 299 && (
           <button
             onClick={handleStart24HourTrial}
             disabled={trialLoading}
             className="px-5 py-3 bg-emerald-600 hover:bg-emerald-500 text-white font-semibold rounded-xl text-xs shadow-lg shadow-emerald-600/25 transition-all flex items-center gap-2 disabled:opacity-50"
           >
             <Clock className="w-4 h-4" />
-            <span>{trialLoading ? 'Checking Eligibility...' : 'Start 24-Hour Free Trial (Google)'}</span>
+            <span>{trialLoading ? 'Starting Trial...' : 'Start 24-Hour Free Trial'}</span>
           </button>
         )}
         <button
@@ -862,8 +1060,8 @@ export default function App() {
       {!currentUser && (
         <p className="text-[11px] text-slate-400 mt-4">
           Already subscribed?{' '}
-          <button onClick={() => setIsAuthModalOpen(true)} className="text-indigo-400 hover:underline font-medium">
-            Sign in to restore your plan
+          <button onClick={() => openSignInModal('signin')} className="text-indigo-400 hover:underline font-medium">
+            Log in to restore your plan
           </button>
         </p>
       )}
@@ -880,7 +1078,7 @@ export default function App() {
             <Bot className="w-5 h-5 text-white" />
           </div>
           <span className="text-xl font-bold tracking-tight text-white">
-            VoxaDesk<span className="text-indigo-400">.ai</span>
+            Ring<span className="text-indigo-400">latch</span>
           </span>
         </div>
 
@@ -959,7 +1157,7 @@ export default function App() {
             <button
               onClick={handleInstallClick}
               className="hidden sm:flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-300 bg-slate-800/80 hover:bg-slate-800 border border-slate-700 rounded-lg transition-colors whitespace-nowrap shrink-0"
-              title="Install VoxaDesk AI App"
+              title="Install Ringlatch App"
             >
               <Download className="w-3.5 h-3.5 text-indigo-400" />
               <span>Install App</span>
@@ -991,11 +1189,11 @@ export default function App() {
             </div>
           ) : (
             <button
-              onClick={() => setIsAuthModalOpen(true)}
+              onClick={() => openSignInModal('signin')}
               className="px-3.5 py-2 text-xs font-semibold text-white bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg transition-all whitespace-nowrap shrink-0 flex items-center gap-1.5"
             >
               <User className="w-3.5 h-3.5 text-indigo-400" />
-              <span>Sign In</span>
+              <span>Log In</span>
             </button>
           )}
 
@@ -1038,7 +1236,7 @@ export default function App() {
                   </span>
                 </h1>
                 <p className="text-lg text-slate-300 leading-relaxed mb-8">
-                  VoxaDesk AI answers calls 24/7 in a natural human voice, dispatches instant WhatsApp & SMS recoveries within 3 seconds, secures booking deposits, and qualifies leads with Gemini AI.
+                  Ringlatch answers calls 24/7 in a natural human voice, dispatches instant WhatsApp & SMS recoveries within 3 seconds, secures booking deposits, and qualifies leads with Gemini AI.
                 </p>
                 <div className="flex flex-wrap items-center justify-center lg:justify-start gap-4">
                   <button
@@ -1047,11 +1245,11 @@ export default function App() {
                     className="px-6 py-3.5 bg-indigo-600 hover:bg-indigo-500 text-white font-semibold rounded-xl shadow-xl shadow-indigo-600/30 transition-all flex items-center gap-2 text-sm disabled:opacity-50"
                   >
                     <Clock className="w-4 h-4" />
-                    <span>{trialLoading ? 'Verifying Google & Device...' : 'Start 24-Hour Free Trial'}</span>
+                    <span>{trialLoading ? 'Starting Free Trial...' : 'Start 24-Hour Free Trial'}</span>
                     <ArrowRight className="w-4 h-4" />
                   </button>
                   <button
-                    onClick={() => openCheckout('Growth ($299/mo)', 299)}
+                    onClick={() => openCheckout('Ringlatch Growth Plan - $299/mo', 299)}
                     className="px-6 py-3.5 bg-emerald-600 hover:bg-emerald-500 text-white font-semibold rounded-xl shadow-lg shadow-emerald-600/20 transition-all text-sm"
                   >
                     Unlock Growth Plan
@@ -1078,7 +1276,7 @@ export default function App() {
                 <div className="mt-8 flex flex-wrap items-center justify-center lg:justify-start gap-6 text-xs text-slate-400">
                   <div className="flex items-center gap-2">
                     <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                    <span>24-Hour Free Trial (Google Sign-In Required)</span>
+                    <span>Instant 24-Hour Free Trial</span>
                   </div>
                   <div className="flex items-center gap-2">
                     <CheckCircle2 className="w-4 h-4 text-emerald-400" />
@@ -1117,7 +1315,7 @@ export default function App() {
                       <span>WhatsApp + SMS Deposit Link Sent</span>
                       <span>Auto-Pilot</span>
                     </div>
-                    <p className="text-xs text-emerald-200">"Hi Sarah! Lock in your emergency slot with our 1-click $50 deposit link: pay.voxadesk.ai/dep/apex"</p>
+                    <p className="text-xs text-emerald-200">"Hi Sarah! Lock in your emergency slot with our 1-click $50 deposit link: pay.ringlatch.com/dep/apex"</p>
                   </div>
                 </div>
 
@@ -1341,7 +1539,7 @@ export default function App() {
                             >
                               {msg.sender !== 'system' && (
                                 <p className="font-semibold text-[10px] opacity-70 mb-0.5">
-                                  {msg.sender === 'client' ? 'Client' : 'VoxaDesk AI + WhatsApp'}
+                                  {msg.sender === 'client' ? 'Client' : 'Ringlatch + WhatsApp'}
                                 </p>
                               )}
                               {msg.text}
@@ -1426,10 +1624,10 @@ export default function App() {
                     {formatMoney(monthlyLostRevenue)}
                   </p>
                   <p className="text-xs text-slate-300 mb-6">
-                    Recovered instantly with VoxaDesk AI's WhatsApp, SMS, and Deposit workflows.
+                    Recovered instantly with Ringlatch's WhatsApp, SMS, and Deposit workflows.
                   </p>
                   <button
-                    onClick={() => openCheckout('Growth ($299/mo)', 299)}
+                    onClick={() => openCheckout('Ringlatch Growth Plan - $299/mo', 299)}
                     className="w-full py-3.5 bg-indigo-600 hover:bg-indigo-500 text-white font-semibold rounded-xl shadow-lg shadow-indigo-600/30 transition-all text-sm"
                   >
                     Claim This Revenue Now
@@ -1443,17 +1641,17 @@ export default function App() {
               <div className="max-w-5xl mx-auto text-center mb-16">
                 <h2 className="text-3xl font-bold text-white mb-3">Enterprise Pricing Tiers</h2>
                 <p className="text-slate-400 text-sm max-w-xl mx-auto">
-                  Start with a 24-hour free trial (1 per verified Google account & device), or unlock immediately via PayPal and Credit/Debit Card.
+                  Start with an instant 24-hour free trial, or unlock immediately via PayPal and Credit/Debit Card.
                 </p>
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-3 gap-8 max-w-6xl mx-auto">
-                {/* Growth Plan */}
+                {/* Ringlatch Growth Plan */}
                 <div className="bg-slate-900 border border-slate-800 rounded-2xl p-8 flex flex-col justify-between hover:border-indigo-500/50 transition-all">
                   <div>
                     <div className="flex items-center justify-between mb-1">
-                      <h3 className="text-lg font-bold text-white">Growth</h3>
-                      {userProfile?.planTier === 'Growth ($299/mo)' && userProfile?.subscriptionStatus === 'Active' && (
+                      <h3 className="text-lg font-bold text-white">Ringlatch Growth</h3>
+                      {userProfile?.planTier === 'Ringlatch Growth Plan - $299/mo' && userProfile?.subscriptionStatus === 'Active' && (
                         <span className="text-[11px] font-semibold text-emerald-400">Active Plan ✓</span>
                       )}
                     </div>
@@ -1476,10 +1674,10 @@ export default function App() {
                       disabled={trialLoading}
                       className="w-full py-2.5 bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 font-semibold rounded-xl text-xs transition-colors border border-emerald-500/40 disabled:opacity-50"
                     >
-                      Start 24-Hour Free Trial (Google)
+                      Start 24-Hour Free Trial
                     </button>
                     <button
-                      onClick={() => openCheckout('Growth ($299/mo)', 299)}
+                      onClick={() => openCheckout('Ringlatch Growth Plan - $299/mo', 299)}
                       className="w-full py-3 bg-slate-800 hover:bg-slate-700 text-white font-semibold rounded-xl text-sm transition-colors border border-slate-700"
                     >
                       Pay with PayPal
@@ -1487,15 +1685,15 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* Scale Plan (Most Popular) */}
+                {/* Ringlatch Scale Plan (Most Popular) */}
                 <div className="bg-gradient-to-b from-indigo-950/40 to-slate-900 border-2 border-indigo-500 rounded-2xl p-8 flex flex-col justify-between relative shadow-2xl shadow-indigo-500/10">
                   <div className="absolute -top-3 left-1/2 -translate-x-1/2 bg-indigo-600 text-white text-[10px] font-bold px-3 py-1 rounded-full uppercase tracking-wider">
                     Most Popular
                   </div>
                   <div>
                     <div className="flex items-center justify-between mb-1">
-                      <h3 className="text-lg font-bold text-white">Scale</h3>
-                      {userProfile?.planTier === 'Scale ($999/mo)' && userProfile?.subscriptionStatus === 'Active' && (
+                      <h3 className="text-lg font-bold text-white">Ringlatch Scale</h3>
+                      {userProfile?.planTier === 'Ringlatch Scale Plan - $999/mo' && userProfile?.subscriptionStatus === 'Active' && (
                         <span className="text-[11px] font-semibold text-emerald-400">Active Plan ✓</span>
                       )}
                     </div>
@@ -1513,19 +1711,19 @@ export default function App() {
                     </ul>
                   </div>
                   <button
-                    onClick={() => openCheckout('Scale ($999/mo)', 999)}
+                    onClick={() => openCheckout('Ringlatch Scale Plan - $999/mo', 999)}
                     className="w-full py-3 bg-indigo-600 hover:bg-indigo-500 text-white font-semibold rounded-xl text-sm transition-colors shadow-lg shadow-indigo-600/30"
                   >
                     Pay with PayPal
                   </button>
                 </div>
 
-                {/* White-Label Agency Plan */}
+                {/* Ringlatch White Label Agency Plan */}
                 <div className="bg-slate-900 border border-slate-800 rounded-2xl p-8 flex flex-col justify-between hover:border-emerald-500/50 transition-all">
                   <div>
                     <div className="flex items-center justify-between mb-1">
-                      <h3 className="text-lg font-bold text-white">White-Label Agency</h3>
-                      {userProfile?.planTier === 'White-Label Agency ($1,499/mo)' && userProfile?.subscriptionStatus === 'Active' && (
+                      <h3 className="text-lg font-bold text-white">Ringlatch White Label Agency</h3>
+                      {userProfile?.planTier === 'Ringlatch White Label Agency - $1499/mo' && userProfile?.subscriptionStatus === 'Active' && (
                         <span className="text-[11px] font-semibold text-emerald-400">Active Plan ✓</span>
                       )}
                     </div>
@@ -1543,7 +1741,7 @@ export default function App() {
                     </ul>
                   </div>
                   <button
-                    onClick={() => openCheckout('White-Label Agency ($1,499/mo)', 1499)}
+                    onClick={() => openCheckout('Ringlatch White Label Agency - $1499/mo', 1499)}
                     className="w-full py-3 bg-slate-800 hover:bg-slate-700 text-white font-semibold rounded-xl text-sm transition-colors border border-slate-700"
                   >
                     Pay with PayPal
@@ -1633,8 +1831,8 @@ export default function App() {
               <div className="pt-6 border-t border-slate-800">
                 <div className="bg-slate-950 rounded-xl p-3 border border-slate-800 text-xs">
                   <p className="font-semibold text-white mb-0.5">Enterprise Billing</p>
-                  <p className="text-slate-400 mb-2">support@voxadesk.ai</p>
-                  <span className="text-emerald-400 text-[11px] font-medium">Firestore & PayPal Secured</span>
+                  <p className="text-slate-400 mb-2">support@ringlatch.com</p>
+                  <span className="text-emerald-400 text-[11px] font-medium">PayPal & Supabase Secured</span>
                 </div>
               </div>
             </aside>
@@ -1654,7 +1852,7 @@ export default function App() {
                       {previewFreeMode
                         ? 'Previewing Locked Gate — Paid Automation Features Locked'
                         : isAdmin
-                          ? `Active Plan: ${userProfile?.planTier || 'White-Label Agency ($1,499/mo)'} — Admin Access`
+                          ? `Active Plan: ${userProfile?.planTier || 'Ringlatch White Label Agency - $1499/mo'} — Admin Access`
                           : userProfile?.subscriptionStatus === 'Active'
                             ? `Active Plan: ${userProfile?.planTier} — Paid Features Unlocked`
                             : isTrialActive
@@ -1666,11 +1864,11 @@ export default function App() {
                     <p className="text-[11px] text-slate-300">
                       {planLevel > 0
                         ? isTrialActive
-                          ? 'Your 24-hour Growth trial is active (tracked in Firestore with Google & device verification).'
+                          ? 'Your 24-hour Ringlatch Growth trial is active. Explore AI Voice Studio, WhatsApp + SMS recovery, and booking deposit links.'
                           : 'Your AI Voice Receptionist, WhatsApp + SMS dual-channel, and booking deposit links are ready.'
                         : isTrialExpired
                           ? 'Your 24-hour trial window has ended. Upgrade via PayPal to restore full access.'
-                          : 'Sign in with Google to activate one 24-hour free trial per account and device, or upgrade instantly.'}
+                          : 'Create an account with your email and password to start your 24-hour free trial immediately.'}
                     </p>
                   </div>
                 </div>
@@ -1685,7 +1883,12 @@ export default function App() {
                     </button>
                   )}
                   <button
-                    onClick={() => openCheckout(planLevel === 0 ? 'Growth ($299/mo)' : 'White-Label Agency ($1,499/mo)', planLevel === 0 ? 299 : 1499)}
+                    onClick={() =>
+                      openCheckout(
+                        planLevel === 0 ? 'Ringlatch Growth Plan - $299/mo' : 'Ringlatch White Label Agency - $1499/mo',
+                        planLevel === 0 ? 299 : 1499
+                      )
+                    }
                     className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white font-semibold rounded-xl text-xs whitespace-nowrap transition-colors"
                   >
                     {planLevel === 0 ? 'Upgrade & Unlock Now' : 'Upgrade / Switch Plan'}
@@ -1767,7 +1970,7 @@ export default function App() {
                         </button>
                       ) : (
                         <button
-                          onClick={() => openCheckout('Growth ($299/mo)', 299)}
+                          onClick={() => openCheckout('Ringlatch Growth Plan - $299/mo', 299)}
                           className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-amber-400 border border-amber-500/30 font-semibold rounded-lg text-xs flex items-center gap-1.5"
                         >
                           <Lock className="w-3.5 h-3.5" />
@@ -1830,8 +2033,8 @@ export default function App() {
                   {planLevel < 1 ? (
                     renderLockedGate(
                       'Unlock AI Voice & WhatsApp Studio',
-                      'Activate the Growth ($299/mo) plan or higher to customize WhatsApp + SMS dual-channel automation, booking deposit links, competitor hang-up rescue, and test your Gemini AI receptionist live.',
-                      'Growth ($299/mo)',
+                      'Activate the Ringlatch Growth Plan ($299/mo) or higher to customize WhatsApp + SMS dual-channel automation, booking deposit links, competitor hang-up rescue, and test your Gemini AI receptionist live.',
+                      'Ringlatch Growth Plan - $299/mo',
                       299
                     )
                   ) : (
@@ -1927,7 +2130,7 @@ export default function App() {
                             <div className="bg-slate-950 rounded-xl p-4 border border-slate-800 space-y-2 text-xs">
                               <p className="font-semibold text-emerald-400">AI Response & Deposit Link:</p>
                               <p className="text-slate-200">{testAiResult.aiReply}</p>
-                              <p className="text-indigo-300 font-mono">Deposit Link: pay.voxadesk.ai/dep/live-99</p>
+                              <p className="text-indigo-300 font-mono">Deposit Link: pay.ringlatch.com/dep/live-99</p>
                             </div>
                           )}
                         </div>
@@ -1948,8 +2151,8 @@ export default function App() {
                   {planLevel < 1 ? (
                     renderLockedGate(
                       'Unlock Unified Lead Inbox & CRM Pipeline',
-                      'Upgrade to Growth ($299/mo) or higher to search, manage, and export live missed-call WhatsApp threads, AI lead scores, and paid booking deposits.',
-                      'Growth ($299/mo)',
+                      'Upgrade to the Ringlatch Growth Plan ($299/mo) or higher to search, manage, and export live missed-call WhatsApp threads, AI lead scores, and paid booking deposits.',
+                      'Ringlatch Growth Plan - $299/mo',
                       299
                     )
                   ) : (
@@ -2033,8 +2236,8 @@ export default function App() {
                   {planLevel < 3 ? (
                     renderLockedGate(
                       'Unlock White-Label Agency Portal',
-                      'Upgrade to the White-Label Agency ($1,499/mo) plan to launch unlimited client sub-accounts, connect your custom domain (app.youragency.com), and rebill clients directly.',
-                      'White-Label Agency ($1,499/mo)',
+                      'Upgrade to the Ringlatch White Label Agency Plan ($1,499/mo) to launch unlimited client sub-accounts, connect your custom domain (app.youragency.com), and rebill clients directly.',
+                      'Ringlatch White Label Agency - $1499/mo',
                       1499
                     )
                   ) : agencyViewMode === 'admin' ? (
@@ -2114,7 +2317,7 @@ export default function App() {
                     <p className="text-xs text-slate-400">
                       {isAdmin
                         ? 'Real-time PayPal Live Captures and subscription activations.'
-                        : 'Your PayPal payment history synced with Cloud Firestore.'}
+                        : 'Your Ringlatch PayPal payment history and active plan receipts.'}
                     </p>
                   </div>
 
@@ -2122,10 +2325,10 @@ export default function App() {
                     <div className="bg-slate-900 border border-slate-800 rounded-2xl p-8 text-center">
                       <p className="text-sm text-slate-300 mb-4">Sign in to view your payments and invoices.</p>
                       <button
-                        onClick={() => setIsAuthModalOpen(true)}
+                        onClick={() => openSignInModal('signin')}
                         className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white font-semibold rounded-xl text-xs"
                       >
-                        Sign In
+                        Log In
                       </button>
                     </div>
                   ) : (
@@ -2183,12 +2386,12 @@ export default function App() {
                 <div className="space-y-8">
                   <div>
                     <h2 className="text-2xl font-bold text-white mb-1">Settings & Support</h2>
-                    <p className="text-xs text-slate-400">Firebase security profile, PayPal live billing status, and direct support contact.</p>
+                    <p className="text-xs text-slate-400">Account security profile, PayPal live billing status, and direct support contact.</p>
                   </div>
 
                   <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
                     <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-5 shadow-xl">
-                      <h3 className="text-sm font-bold text-white">Firebase Auth & Subscription Profile</h3>
+                      <h3 className="text-sm font-bold text-white">Account & Subscription Profile</h3>
                       <div className="space-y-2 text-xs">
                         <p className="text-slate-300">
                           Signed in as: <strong className="text-white">{currentUser?.email || 'Not signed in'}</strong>
@@ -2210,12 +2413,12 @@ export default function App() {
                           </strong>
                         </p>
                         <p className="text-slate-300">
-                          Trial Anti-Abuse: <strong className="text-emerald-400">Google Auth + Email Hash + Device Fingerprint</strong>
+                          Trial Protection: <strong className="text-emerald-400">Email Auth + Normalized Email Hash + Device Fingerprint</strong>
                         </p>
                         <p className="text-slate-300">
                           PayPal Gateway:{' '}
-                          <strong className={paypalServerVerified ? 'text-emerald-400' : 'text-indigo-400'}>
-                            {paypalServerVerified ? 'Live Server-Verified (Secret Active)' : 'Live Client Checkout (Add PAYPAL_CLIENT_SECRET for Server API)'}
+                          <strong className="text-emerald-400">
+                            {paypalServerVerified ? 'Live Server-Verified Checkout' : 'Live PayPal Checkout Active'}
                           </strong>
                         </p>
                       </div>
@@ -2228,11 +2431,11 @@ export default function App() {
                           <Headphones className="w-5 h-5 text-indigo-400" />
                           <div>
                             <p className="text-xs font-bold text-white">24/7 VIP Enterprise Support</p>
-                            <p className="text-xs text-emerald-400 font-mono font-bold">support@voxadesk.ai</p>
+                            <p className="text-xs text-emerald-400 font-mono font-bold">support@ringlatch.com</p>
                           </div>
                         </div>
                         <p className="text-xs text-slate-400">
-                          Reach out directly for PayPal enterprise invoicing, agency onboarding, and WhatsApp dual-channel configuration.
+                          Reach out directly for PayPal enterprise invoicing, agency onboarding, and WhatsApp dual-channel configuration at https://ringlatch.com.
                         </p>
                       </div>
                     </div>
@@ -2244,7 +2447,7 @@ export default function App() {
         )}
       </main>
 
-      {/* ================= FIREBASE AUTH MODAL ================= */}
+      {/* ================= SUPABASE AUTH MODAL ================= */}
       {isAuthModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
           <div className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-2xl p-6 lg:p-8 shadow-2xl relative text-left">
@@ -2253,25 +2456,60 @@ export default function App() {
                 setIsAuthModalOpen(false);
                 setPendingPlanAfterAuth(null);
                 setPendingTrialAfterAuth(false);
+                setAuthError('');
+                setAuthMessage('');
               }}
               className="absolute top-5 right-5 text-slate-400 hover:text-white"
             >
               <X className="w-5 h-5" />
             </button>
 
-            <div className="mb-6">
-              <span className="text-xs font-semibold text-indigo-400 uppercase tracking-wider">Firebase Authentication</span>
-              <h3 className="text-xl font-bold text-white mt-1">{authMode === 'signin' ? 'Sign In to VoxaDesk AI' : 'Create Your Account'}</h3>
-              {pendingPlanAfterAuth && (
-                <p className="text-xs text-emerald-400 mt-1">
-                  Sign in to continue to PayPal checkout for {pendingPlanAfterAuth.name}.
-                </p>
-              )}
-              {pendingTrialAfterAuth && (
-                <p className="text-xs text-amber-300 mt-1">
-                  Google Sign-In is required to verify and start your 24-hour free trial (1 per account and device).
-                </p>
-              )}
+            <div className="mb-5">
+              <span className="text-xs font-semibold text-indigo-400 uppercase tracking-wider">Ringlatch Account</span>
+              <h3 className="text-xl font-bold text-white mt-1">
+                {authMode === 'signup' ? 'Start Your 24-Hour Free Trial' : 'Log In to Ringlatch'}
+              </h3>
+              <p className="text-xs text-slate-400 mt-1">
+                {pendingPlanAfterAuth
+                  ? `Enter your email and password to continue to PayPal checkout for ${pendingPlanAfterAuth.name}.`
+                  : authMode === 'signup'
+                    ? 'Create your account with email and password for instant access to the Ringlatch dashboard.'
+                    : 'Welcome back. Log in with your email and password to access your dashboard.'}
+              </p>
+            </div>
+
+            {/* Clean Toggle between Start 24-Hour Free Trial & Log In */}
+            <div className="grid grid-cols-2 gap-1.5 bg-slate-950 border border-slate-800 p-1 rounded-xl mb-5">
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthMode('signup');
+                  setAuthError('');
+                  setAuthMessage('');
+                }}
+                className={`py-2 px-3 rounded-lg text-xs font-semibold transition-all ${
+                  authMode === 'signup'
+                    ? 'bg-indigo-600 text-white shadow-md'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                Start 24-Hour Free Trial
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthMode('signin');
+                  setAuthError('');
+                  setAuthMessage('');
+                }}
+                className={`py-2 px-3 rounded-lg text-xs font-semibold transition-all ${
+                  authMode === 'signin'
+                    ? 'bg-indigo-600 text-white shadow-md'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                Log In
+              </button>
             </div>
 
             {authError && (
@@ -2280,65 +2518,50 @@ export default function App() {
               </div>
             )}
 
-            <div className="space-y-4">
+            {authMessage && (
+              <div className="bg-emerald-950/40 border border-emerald-500/40 rounded-xl p-3 mb-4 text-xs text-emerald-300">
+                {authMessage}
+              </div>
+            )}
+
+            <form onSubmit={handleEmailAuth} className="space-y-4">
+              <div>
+                <label className="block text-[11px] font-medium text-slate-400 mb-1">Email Address</label>
+                <input
+                  type="email"
+                  required
+                  placeholder="you@company.com"
+                  value={authEmail}
+                  onChange={(e) => setAuthEmail(e.target.value)}
+                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-indigo-500"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-400 mb-1">Password</label>
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  placeholder="Minimum 6 characters"
+                  value={authPassword}
+                  onChange={(e) => setAuthPassword(e.target.value)}
+                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-indigo-500"
+                />
+              </div>
               <button
-                onClick={handleGoogleSignIn}
-                className="w-full py-3 bg-white hover:bg-slate-100 text-slate-900 font-semibold rounded-xl text-xs transition-colors flex items-center justify-center gap-3 shadow-md"
+                type="submit"
+                disabled={authLoading}
+                className="w-full py-3 bg-indigo-600 hover:bg-indigo-500 text-white font-semibold rounded-xl text-xs transition-colors shadow-lg shadow-indigo-600/30 disabled:opacity-50"
               >
-                <svg className="w-4 h-4" viewBox="0 0 24 24">
-                  <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" />
-                  <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" />
-                  <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z" />
-                  <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z" />
-                </svg>
-                <span>Continue with Google</span>
+                {authLoading
+                  ? authMode === 'signup'
+                    ? 'Creating Account & Starting Trial...'
+                    : 'Logging In...'
+                  : authMode === 'signup'
+                    ? 'Start 24-Hour Free Trial'
+                    : 'Log In to Dashboard'}
               </button>
-
-              <div className="relative flex py-2 items-center">
-                <div className="flex-grow border-t border-slate-800"></div>
-                <span className="flex-shrink mx-4 text-slate-500 text-[11px]">or email</span>
-                <div className="flex-grow border-t border-slate-800"></div>
-              </div>
-
-              <form onSubmit={handleEmailAuth} className="space-y-3">
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-400 mb-1">Email Address</label>
-                  <input
-                    type="email"
-                    required
-                    value={authEmail}
-                    onChange={(e) => setAuthEmail(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-400 mb-1">Password</label>
-                  <input
-                    type="password"
-                    required
-                    value={authPassword}
-                    onChange={(e) => setAuthPassword(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500"
-                  />
-                </div>
-                <button
-                  type="submit"
-                  className="w-full py-3 bg-indigo-600 hover:bg-indigo-500 text-white font-semibold rounded-xl text-xs transition-colors shadow-lg shadow-indigo-600/30"
-                >
-                  {authMode === 'signin' ? 'Sign In' : 'Create Account'}
-                </button>
-              </form>
-
-              <div className="text-center pt-2">
-                <button
-                  type="button"
-                  onClick={() => setAuthMode(authMode === 'signin' ? 'signup' : 'signin')}
-                  className="text-xs text-indigo-400 hover:underline"
-                >
-                  {authMode === 'signin' ? "Don't have an account? Sign up" : 'Already have an account? Sign in'}
-                </button>
-              </div>
-            </div>
+            </form>
           </div>
         </div>
       )}
@@ -2458,10 +2681,28 @@ export default function App() {
                             intent: 'CAPTURE',
                             purchase_units: [
                               {
-                                description: `VoxaDesk AI - ${selectedPlan.name}`,
+                                description: selectedPlan.name,
+                                items: [
+                                  {
+                                    name: selectedPlan.name,
+                                    description: `Ringlatch 24/7 AI Voice Receptionist & Lead Recovery (${selectedPlan.name})`,
+                                    quantity: '1',
+                                    unit_amount: {
+                                      currency_code: paypalCurrency,
+                                      value: getPayPalAmount(selectedPlan)
+                                    },
+                                    category: 'DIGITAL_GOODS'
+                                  }
+                                ],
                                 amount: {
                                   currency_code: paypalCurrency,
-                                  value: getPayPalAmount(selectedPlan)
+                                  value: getPayPalAmount(selectedPlan),
+                                  breakdown: {
+                                    item_total: {
+                                      currency_code: paypalCurrency,
+                                      value: getPayPalAmount(selectedPlan)
+                                    }
+                                  }
                                 }
                               }
                             ]
@@ -2520,8 +2761,8 @@ export default function App() {
       {showIOSGuide && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
           <div className="w-full max-w-sm bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-2xl text-left">
-            <h3 className="text-lg font-bold text-white mb-2">Install VoxaDesk AI</h3>
-            <p className="text-xs text-slate-300 leading-relaxed mb-4">To install VoxaDesk AI on your iPhone, iPad, Android, or Desktop:</p>
+            <h3 className="text-lg font-bold text-white mb-2">Install Ringlatch</h3>
+            <p className="text-xs text-slate-300 leading-relaxed mb-4">To install Ringlatch on your iPhone, iPad, Android, or Desktop:</p>
             <ol className="text-xs text-slate-300 space-y-2 list-decimal pl-4 mb-6">
               <li>
                 <strong>iPhone/iPad (Safari):</strong> Tap <strong>Share</strong> &rarr; <strong>Add to Home Screen</strong>.
@@ -2548,13 +2789,16 @@ export default function App() {
         <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-6">
           <div className="flex items-center gap-3">
             <div className="w-6 h-6 rounded-lg bg-indigo-600 flex items-center justify-center text-white font-bold text-xs">
-              V
+              R
             </div>
-            <span className="font-semibold text-white">VoxaDesk AI</span>
-            <span>&copy; {new Date().getFullYear()} All rights reserved.</span>
+            <span className="font-semibold text-white">Ringlatch</span>
+            <span>&copy; {new Date().getFullYear()} Ringlatch. All rights reserved.</span>
           </div>
           <div className="flex items-center gap-6 text-slate-400">
-            <span>Support: support@voxadesk.ai</span>
+            <a href="https://ringlatch.com" className="hover:text-white transition-colors">
+              ringlatch.com
+            </a>
+            <span>Support: support@ringlatch.com</span>
             <span>Privacy Policy</span>
             <span>Terms of Service</span>
           </div>

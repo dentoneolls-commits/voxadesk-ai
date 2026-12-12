@@ -16,9 +16,9 @@ const PAYPAL_CLIENT_ID =
   'BAAdigt4bbp-Pp8kCMnm0QRhv8r2mDsYYKutt5IceM2Pw8eqRIy4KaWDlaOsvGLIbOdlYNzvYB5zhuNTng';
 
 const PLAN_PRICES_USD: Record<string, number> = {
-  'Growth ($299/mo)': 299,
-  'Scale ($999/mo)': 999,
-  'White-Label Agency ($1,499/mo)': 1499,
+  'Ringlatch Growth Plan - $299/mo': 299,
+  'Ringlatch Scale Plan - $999/mo': 999,
+  'Ringlatch White Label Agency - $1499/mo': 1499,
 };
 
 const PAYPAL_RATES: Record<string, number> = {
@@ -76,6 +76,15 @@ async function startServer() {
     },
   });
 
+  // Authoritative server UTC timestamp for 24-hour trial tracking
+  app.get('/api/server-time', (_req, res) => {
+    const now = new Date();
+    res.json({
+      nowIso: now.toISOString(),
+      nowMs: now.getTime(),
+    });
+  });
+
   // Check whether PayPal server-side security key is configured
   app.get('/api/paypal/status', (_req, res) => {
     res.json({
@@ -83,7 +92,7 @@ async function startServer() {
     });
   });
 
-  // Server-side PayPal Order Creation (enforces catalog pricing and keeps PAYPAL_CLIENT_SECRET on server)
+  // Server-side PayPal Order Creation (enforces Ringlatch catalog pricing & receipt descriptions)
   app.post('/api/paypal/create-order', async (req, res) => {
     try {
       const { planName, currency } = req.body || {};
@@ -108,10 +117,28 @@ async function startServer() {
           intent: 'CAPTURE',
           purchase_units: [
             {
-              description: `VoxaDesk AI - ${planName}`,
+              description: planName,
+              items: [
+                {
+                  name: planName,
+                  description: `Ringlatch 24/7 AI Voice Receptionist & Lead Recovery (${planName})`,
+                  quantity: '1',
+                  unit_amount: {
+                    currency_code: currency,
+                    value: expectedAmount,
+                  },
+                  category: 'DIGITAL_GOODS',
+                },
+              ],
               amount: {
                 currency_code: currency,
                 value: expectedAmount,
+                breakdown: {
+                  item_total: {
+                    currency_code: currency,
+                    value: expectedAmount,
+                  },
+                },
               },
             },
           ],
@@ -192,7 +219,7 @@ async function startServer() {
     try {
       const { businessName, industry, greetingScript, customerMessage } = req.body;
 
-      const systemPrompt = `You are VoxaDesk AI, an advanced 24/7 AI Voice Receptionist and Missed-Call SMS Recovery agent for ${businessName || 'Apex Business'} (${industry || 'Professional Services'}).
+      const systemPrompt = `You are Ringlatch, an advanced 24/7 AI Voice Receptionist and Missed-Call SMS & WhatsApp Recovery agent for ${businessName || 'Apex Business'} (${industry || 'Professional Services'}).
 Your goal is to politely greet the caller, understand their needs, qualify their budget/intent, answer inquiries based on company guidelines, and secure a calendar appointment or confirm an instant SMS follow-up.
 Greeting script to emulate: "${greetingScript || 'Thank you for calling. How can we assist you today?'}"
 Respond naturally, helpfully, and professionally. After your response, provide a JSON block with:
@@ -257,7 +284,7 @@ Respond naturally, helpfully, and professionally. After your response, provide a
 
   const port = Number(process.env.PORT) || 3000;
   app.listen(port, '0.0.0.0', () => {
-    console.log(`VoxaDesk AI server running at http://localhost:${port}`);
+    console.log(`Ringlatch server running at http://localhost:${port}`);
   });
 }
 
